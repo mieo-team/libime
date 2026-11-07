@@ -63,7 +63,17 @@ std::vector<std::string> PinyinRepair::variants(
     }
     std::sort(out.begin(), out.end());
     out.erase(std::unique(out.begin(), out.end()), out.end());
-    std::erase_if(out, [cost](const std::string &v) { return splitCost(v) >= cost; });
+    std::erase_if(out, [cost, len = input.size()](const std::string &v) {
+        const int vc = splitCost(v);
+        if (vc >= cost) {
+            return true;
+        }
+        // Deleting a valid initial from an abbreviation reduces splitCost by 1 merely because
+        // the string is one syllable shorter, while one fewer word saves ~4.5 log10 in the LM
+        // and beats PINYIN_REPAIR_PENALTY. Keep deletions only when they resolve the whole input
+        // into full syllables (vc == 0, e.g. zhonggguo -> zhongguo) or drop a stray letter (+5).
+        return v.size() < len && vc > 0 && cost - vc <= 1;
+    });
     return out;
 }
 

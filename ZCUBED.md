@@ -15,7 +15,7 @@ changed code is marked `zc fork:` where it is not self-evident.
 | Two-key shuangpin from tables the caller gives (`ShuangpinProfile(const ShuangpinTables &)`; ZCubed passes Shoudao from its `spec/shuangpin/shoudao.json`, so key faces and decoder share one table) | `pinyin/shuangpinprofile.*` |
 | Flat fuzzy (z/zh, c/ch, s/sh) and initial-only syllables weighed at 3 fuzzies | `pinyin/constants.h`, `pinyin/pinyindictionary.cpp` |
 | One typing-error model: neighbour, dropped or extra letter, swapped letters (`typoedits.h`, flags `EditTypo`, `Transpose`); replaces the hand-written CommonTypo/AdvancedTypo tables except jv/qv/xv/yv | `pinyin/typoedits.*`, `pinyin/pinyincorrectionprofile.cpp`, `pinyin/pinyindata.cpp`, `pinyin/pinyinencoder.*`, `pinyin/pinyindictionary.cpp`, `pinyin/constants.h` |
-| One-slip repair of a badly split input (`PinyinRepair`) | `pinyin/pinyinrepair.*`, `pinyin/constants.h` |
+| One-slip repair of a badly split input (`PinyinRepair`), ignoring deletions that only drop a bare initial from an abbreviation | `pinyin/pinyinrepair.*`, `pinyin/constants.h` |
 | Language model mapped where it sits inside another file, e.g. an uncompressed APK entry (`StaticLanguageModelFile(file, offset, length)`), prediction table from another source (`setPredictionSource`); needs the KenLM change below | `core/languagemodel.*` |
 | KenLM: read a binary model from a byte range of a larger file (`Config::file_offset`, `file_length`) | submodule `core/kenlm`: `lm/config.*`, `lm/binary_format.*`, `lm/model.cc` |
 | Full pinyin and nine-key: a half-typed final before the end of the input weighed like an initial-only syllable; the last segment skips the pinyin-keyed match caches | `pinyin/constants.h`, `pinyin/pinyindictionary.cpp` |
