@@ -20,8 +20,8 @@ constexpr int PINYIN_FLAT_FUZZY_FACTOR = 3;
 // read as one more abbreviated character; 3 corrects more swaps and omissions
 // without losing mixed abbreviations, 5 starts to.
 constexpr int PINYIN_INITIAL_ONLY_FUZZY_FACTOR = 3;
-// zc fork: a half-typed final before the end of a nine-key input (64426 read as
-// min'gan, 敏感 0.015 ahead of 你好 at the shared single fuzzy) costs as much as a
+// zc fork: a half-typed final before the end of a full-pinyin or nine-key input
+// (64426 read as min'gan, 敏感 0.015 ahead of 你好 at the shared single fuzzy) costs as much as a
 // syllable typed as its initial; the last syllable is still being typed and keeps
 // the shared fuzzy. Typed key by key, 3 gains 48 first choices in 3000 common words
 // and loses 1 (4265494 now 好记性, a better-scoring path the old pruning hid), and

@@ -361,10 +361,15 @@ public:
 
 namespace {
 
-// zc fork: the last segment of a nine-key input (see findMatchesBetween).
-bool isT9Last(const PinyinMatchContext &context, const SegmentGraphNode &node) {
-    return context.spProfile_ && context.spProfile_->isT9() &&
-           &node == &context.graph_.end();
+// zc fork: the last segment when mid-input PartialFinal is weighed higher (see findMatchesBetween).
+bool hasInnerPartialFinal(const PinyinMatchContext &context) {
+    return context.flags_.test(PinyinFuzzyFlag::PartialFinal) &&
+           (!context.spProfile_ || context.spProfile_->isT9());
+}
+
+bool isPartialFinalLast(const PinyinMatchContext &context,
+                        const SegmentGraphNode &node) {
+    return hasInnerPartialFinal(context) && &node == &context.graph_.end();
 }
 
 } // namespace
@@ -672,7 +677,7 @@ bool PinyinDictionaryPrivate::matchWordsForOnePath(
         }
     };
 
-    if (context.matchCacheMap_ && !isT9Last(context, *path.path_.back())) {
+    if (context.matchCacheMap_ && !isPartialFinalLast(context, *path.path_.back())) {
         auto &matchCache = (*context.matchCacheMap_)[path.trie()];
         auto *result =
             matchCache.find(path.path_, context.hasher_, context.hasher_);
@@ -755,16 +760,16 @@ void PinyinDictionaryPrivate::findMatchesBetween(
                   pinyin, *context.spProfile_, context.flags_)
             : PinyinEncoder::stringToSyllablesWithFuzzyFlags(
                   pinyin, context.correctionProfile_.get(), context.flags_);
-    // zc fork: on nine-key, a syllable before the end of the input that is only the start
-    // of a final (64426 read as min'gan, 敏感 over 你好) costs as much as a syllable typed
-    // as its initial; the last one is still being typed and keeps the shared fuzzy.
+    // zc fork: on full pinyin and nine-key, a syllable before the end of the input that is
+    // only the start of a final (64426 read as min'gan, 敏感 over 你好) costs as much as a
+    // syllable typed as its initial; the last one is still being typed and keeps the shared fuzzy.
     // Whether a segment is last is not in the cache keys (pinyin strings only), so the
-    // last segment on nine-key neither reads nor fills them. The end node is discarded
+    // last segment neither reads nor fills them when PartialFinal is on. The end node is discarded
     // on every keystroke (SegmentGraph::merge), so a segment that stops being last is
     // matched again.
-    const bool t9Last = isT9Last(context, currentNode);
+    const bool partialFinalLast = isPartialFinalLast(context, currentNode);
     const size_t partialFinal =
-        context.spProfile_ && context.spProfile_->isT9() && !t9Last
+        hasInnerPartialFinal(context) && !partialFinalLast
             ? PINYIN_T9_INNER_PARTIAL_FUZZY_FACTOR
             : 0;
     const MatchedPinyinPaths &prevMatchedPaths = matchedPathsMap[&prevNode];
@@ -775,7 +780,7 @@ void PinyinDictionaryPrivate::findMatchesBetween(
         segmentPath.push_back(&currentNode);
 
         // A map from trie (dict) to a lru cache.
-        if (context.nodeCacheMap_ && !t9Last) {
+        if (context.nodeCacheMap_ && !partialFinalLast) {
             auto &nodeCache = (*context.nodeCacheMap_)[path.trie()];
             auto *p =
                 nodeCache.find(segmentPath, context.hasher_, context.hasher_);
