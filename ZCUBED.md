@@ -9,7 +9,7 @@ changed code is marked `zc fork:` where it is not self-evident.
 |---|---|
 | Expand each segment graph node once (exponential walk on dense graphs) | `core/segmentgraph.cpp`, `pinyin/pinyindictionary.cpp` |
 | `lookupWord` returns the stored cost, not its raw bits | `pinyin/pinyindictionary.cpp` |
-| Per-keystroke correction costs (`PinyinContext::setKeyCosts`) | `pinyin/pinyincontext.*`, `pinyin/pinyinmatchstate*`, `pinyin/pinyindictionary.cpp` |
+| Per-keystroke correction costs (`PinyinContext::setKeyCosts`) with a 3-fuzzy slip prior (`PINYIN_KEY_CORRECTION_FUZZY_FACTOR`) | `pinyin/constants.h`, `pinyin/pinyincontext.*`, `pinyin/pinyinmatchstate*`, `pinyin/pinyindictionary.cpp` |
 | Sub-dictionary override order (`PinyinDictionary::setOverrideOrder`) | `pinyin/pinyindictionary.*` |
 | Nine-key input as a shuangpin profile (`ShuangpinBuiltinProfile::T9`) | `pinyin/shuangpinprofile.*`, `pinyin/pinyinencoder.cpp` |
 | Two-key shuangpin from tables the caller gives (`ShuangpinProfile(const ShuangpinTables &)`; ZCubed passes Shoudao from its `spec/shuangpin/shoudao.json`, so key faces and decoder share one table) | `pinyin/shuangpinprofile.*` |

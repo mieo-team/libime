@@ -10,6 +10,13 @@ namespace libime {
 constexpr float PINYIN_DISTANCE_PENALTY_FACTOR = 1.8;
 constexpr int PINYIN_ADVACNED_TYPO_FUZZY_FACTOR = 5;
 constexpr int PINYIN_CORRECTION_FUZZY_FACTOR = 10;
+// zc fork: prior (in fuzzies) added to TouchModel's log-likelihood ratio
+// log10 P(touch|intended) - log10 P(touch|typed) in keyCostAdjustment. TouchModel supplies only
+// spatial likelihood, which approaches 0 near a key border even though KeyboardView already
+// expanded valid next-letter hitboxes; adding a 3-fuzzy slip prior turns it into posterior
+// log-odds, stopping in-key jitter from collapsing abbreviated initials into CV syllables
+// (sj->si, gs->ge, smqk->smqi) and gaining +5 top-1 on real300 (s=0.22).
+constexpr int PINYIN_KEY_CORRECTION_FUZZY_FACTOR = 3;
 // zc fork: one missing or extra letter (PinyinFuzzyFlag::EditTypo).
 constexpr int PINYIN_EDIT_TYPO_FUZZY_FACTOR = 10;
 // zc fork: z/zh, c/ch, s/sh each cost this many fuzzies instead of sharing one

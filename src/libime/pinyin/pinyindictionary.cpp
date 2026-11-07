@@ -375,9 +375,9 @@ bool isPartialFinalLast(const PinyinMatchContext &context,
 } // namespace
 
 // A correction syllable is charged a flat 10 fuzzies. When the caller knows where each key
-// was touched, charge the actual log10 P(intended key|touch) - log10 P(typed key|touch) of
-// the one substituted keystroke instead. Applied after the string-keyed caches, since the
-// same syllable string at another position has different touches.
+// was touched, charge the touch log-likelihood ratio log10 P(touch|intended) - log10 P(touch|typed)
+// plus a PINYIN_KEY_CORRECTION_FUZZY_FACTOR slip prior instead. Applied after the string-keyed
+// caches, since the same syllable string at another position has different touches.
 float keyCostAdjustment(const SegmentGraph &graph, const SegmentGraphPath &path,
                         std::string_view encodedPinyin,
                         const PinyinMatchState::KeyCosts &costs, size_t offset) {
@@ -406,7 +406,9 @@ float keyCostAdjustment(const SegmentGraph &graph, const SegmentGraphPath &path,
         const char want = diff < intended.size() ? intended[diff] : 0;
         if (count == 1 && pos < costs.size() && want >= 'a' && want <= 'z') {
             adjust += costs[pos][want - 'a'] -
-                      (PINYIN_CORRECTION_FUZZY_FACTOR * fuzzyCost);
+                      ((PINYIN_CORRECTION_FUZZY_FACTOR -
+                        PINYIN_KEY_CORRECTION_FUZZY_FACTOR) *
+                       fuzzyCost);
         }
     }
     return adjust;
