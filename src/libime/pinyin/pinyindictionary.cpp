@@ -213,7 +213,8 @@ inline void searchOneStep(
     nodes.splice(nodes.end(), std::move(extraNodes));
 }
 
-size_t fuzzyFactor(PinyinFuzzyFlags flags) {
+size_t fuzzyFactor(PinyinFuzzyFlags flags,
+                   size_t southernFactor = PINYIN_SOUTHERN_FUZZY_FACTOR) {
     size_t factor = 0;
     if (flags.test(PinyinFuzzyFlag::Correction)) {
         flags = flags.unset(PinyinFuzzyFlag::Correction);
@@ -238,10 +239,26 @@ size_t fuzzyFactor(PinyinFuzzyFlags flags) {
             factor += PINYIN_FLAT_FUZZY_FACTOR;
         }
     }
+    for (auto south : {PinyinFuzzyFlag::L_N, PinyinFuzzyFlag::F_H,
+                       PinyinFuzzyFlag::L_R}) {
+        if (flags.test(south)) {
+            flags = flags.unset(south);
+            factor += southernFactor;
+        }
+    }
     if (flags != 0) {
         factor += 1;
     }
     return factor;
+}
+
+bool isTypingError(PinyinFuzzyFlags flags) {
+    return flags.testAny(PinyinFuzzyFlags{
+        PinyinFuzzyFlag::Correction,
+        PinyinFuzzyFlag::EditTypo,
+        PinyinFuzzyFlag::Transpose,
+        PinyinFuzzyFlag::AdvancedTypo,
+    });
 }
 
 PinyinDictionary::TrieType loadTextImpl(std::istream &in) {
@@ -372,6 +389,25 @@ bool isPartialFinalLast(const PinyinMatchContext &context,
     return hasInnerPartialFinal(context) && &node == &context.graph_.end();
 }
 
+bool isVowel(char ch) {
+    return ch == 'a' || ch == 'e' || ch == 'i' || ch == 'o' || ch == 'u' ||
+           ch == 'v';
+}
+
+bool isPureVowelFreeAbbr(std::string_view data) {
+    size_t letters = 0;
+    for (char ch : data) {
+        if (ch == '\'') {
+            continue;
+        }
+        if (ch < 'a' || ch > 'z' || isVowel(ch)) {
+            return false;
+        }
+        letters++;
+    }
+    return letters >= 2;
+}
+
 } // namespace
 
 // A correction syllable is charged a flat 10 fuzzies. When the caller knows where each key
@@ -380,18 +416,28 @@ bool isPartialFinalLast(const PinyinMatchContext &context,
 // caches, since the same syllable string at another position has different touches.
 float keyCostAdjustment(const SegmentGraph &graph, const SegmentGraphPath &path,
                         std::string_view encodedPinyin,
-                        const PinyinMatchState::KeyCosts &costs, size_t offset) {
+                        uint64_t keyCorrectionMask,
+                        const PinyinMatchState::KeyCosts &costs, size_t offset,
+                        bool fullPinyin) {
     float adjust = 0;
+    const bool pureVowelFreeAbbr =
+        fullPinyin && isPureVowelFreeAbbr(graph.data());
     size_t syl = 0;
     for (size_t k = 0; k + 1 < path.size() && (syl * 2) + 1 < encodedPinyin.size(); k++) {
         auto typed = graph.segment(*path[k], *path[k + 1]);
         if (typed.starts_with('\'')) {
             continue;
         }
+        const size_t curSyl = syl++;
+        // zc fork: only adjust syllables that actually paid PINYIN_CORRECTION_FUZZY_FACTOR
+        // (10 fuzzies) via PinyinFuzzyFlag::Correction, never other fuzzy syllables
+        // (F_H/L_N/L_R/V_U) in the same word.
+        if (curSyl >= 64 || (keyCorrectionMask & (uint64_t{1} << curSyl)) == 0) {
+            continue;
+        }
         auto intended = PinyinEncoder::initialFinalToPinyinString(
-            static_cast<PinyinInitial>(encodedPinyin[syl * 2]),
-            static_cast<PinyinFinal>(encodedPinyin[(syl * 2) + 1]));
-        syl++;
+            static_cast<PinyinInitial>(encodedPinyin[curSyl * 2]),
+            static_cast<PinyinFinal>(encodedPinyin[(curSyl * 2) + 1]));
         if (typed.size() != intended.size()) {
             continue;
         }
@@ -405,10 +451,25 @@ float keyCostAdjustment(const SegmentGraph &graph, const SegmentGraphPath &path,
         const size_t pos = offset + path[k]->index() + diff;
         const char want = diff < intended.size() ? intended[diff] : 0;
         if (count == 1 && pos < costs.size() && want >= 'a' && want <= 'z') {
-            adjust += costs[pos][want - 'a'] -
-                      ((PINYIN_CORRECTION_FUZZY_FACTOR -
-                        PINYIN_KEY_CORRECTION_FUZZY_FACTOR) *
-                       fuzzyCost);
+            const float touchCost = costs[pos][want - 'a'];
+            if (!std::isfinite(touchCost)) {
+                continue;
+            }
+            // zc fork: on vowel-free pure abbreviations (len >= 2) in full pinyin,
+            // when Correction turns a consonant into a vowel (or collapses a 2-letter
+            // pure abbreviation into a CV syllable), only refund the 7-fuzzy penalty
+            // if touchCost > -0.15f (finger physically neared/crossed to the vowel key).
+            const bool gateAbbrCorrection =
+                pureVowelFreeAbbr &&
+                ((!isVowel(typed[diff]) && isVowel(want)) || typed.size() == 2);
+            if (gateAbbrCorrection && touchCost <= -0.15F) {
+                adjust += touchCost;
+            } else {
+                adjust += touchCost -
+                          ((PINYIN_CORRECTION_FUZZY_FACTOR -
+                            PINYIN_KEY_CORRECTION_FUZZY_FACTOR) *
+                           fuzzyCost);
+            }
         }
     }
     return adjust;
@@ -466,21 +527,29 @@ void PinyinDictionaryPrivate::addEmptyMatch(
             }
             const auto &trie = *q->trie(i);
             currentMatches.emplace_back(&trie, 0, vec, flags_[i]);
-            currentMatches.back().triePositions().emplace_back(0, 0);
+            currentMatches.back().triePositions().push_back({0, 0, false, 0});
         }
     }
 }
 
 // zc fork: partialFinal, when not 0, is what a syllable matched through PartialFinal
-// costs instead of the shared fuzzy (see findMatchesBetween).
+// costs instead of the shared fuzzy (see findMatchesBetween). fullPinyin gates bare-initial
+// southern fuzzies to PINYIN_SOUTHERN_BARE_FUZZY_FACTOR (8) while leaving explicit finals
+// and nine-key/shuangpin at PINYIN_SOUTHERN_FUZZY_FACTOR (3). singleLetterFullPinyin
+// distinguishes standard 1-letter abbreviations (s->sh, z->zh, c->ch, no flat surcharge)
+// from explicit 2-letter flat fuzzies (sh->s).
 PinyinTriePositions traverseAlongPathOneStepBySyllables(
     const MatchedPinyinPath &path,
-    const MatchedPinyinSyllablesWithFuzzyFlags &syls, size_t partialFinal = 0) {
+    const MatchedPinyinSyllablesWithFuzzyFlags &syls, size_t partialFinal = 0,
+    bool fullPinyin = false, bool singleLetterFullPinyin = false) {
     PinyinTriePositions positions;
+    const size_t sylIdx = path.size();
+    const uint64_t sylBit = sylIdx < 64 ? (uint64_t{1} << sylIdx) : 0ULL;
     for (const auto &pr : path.triePositions()) {
-        uint64_t _pos;
-        size_t fuzzies;
-        std::tie(_pos, fuzzies) = pr;
+        const uint64_t _pos = pr.pos_;
+        const size_t fuzzies = pr.fuzzies_;
+        const bool prevCorrection = pr.isCorrection_;
+        const uint64_t prevKeyCorrectionMask = pr.keyCorrectionMask_;
         for (const auto &syl : syls) {
             // make a copy
             auto pos = _pos;
@@ -491,15 +560,20 @@ PinyinTriePositions traverseAlongPathOneStepBySyllables(
             }
             const auto &finals = syl.second;
 
-            auto updateNext = [fuzzies, &path, &positions](PinyinFinal pyFinal,
-                                                           size_t fuzzyFactor,
-                                                           auto pos) {
+            auto updateNext = [fuzzies, prevCorrection, prevKeyCorrectionMask,
+                               sylBit, &path, &positions](
+                                  PinyinFinal pyFinal, size_t fuzzyFactor,
+                                  auto pos, bool stepCorrection,
+                                  bool stepKeyCorrection) {
                 auto final = static_cast<char>(pyFinal);
                 const auto resultRaw = path.trie()->traverseRaw(&final, 1, pos);
 
                 if (!PinyinTrie::isNoPathRaw(resultRaw)) {
                     size_t newFuzzies = fuzzies + fuzzyFactor;
-                    positions.emplace_back(pos, newFuzzies);
+                    positions.push_back(
+                        {pos, newFuzzies, prevCorrection || stepCorrection,
+                         prevKeyCorrectionMask |
+                             (stepKeyCorrection ? sylBit : 0ULL)});
                 }
             };
             // zc fork: the initial-only reading can share this initial with a corrected
@@ -509,9 +583,9 @@ PinyinTriePositions traverseAlongPathOneStepBySyllables(
             // starting with them. Expand it next to a corrected reading too. Key correction
             // is full pinyin only; nine-key keeps the old rule (there 74 shares SH with si
             // read flat as shi, and expanding it cost more nine-key words than it gained).
-            // Once expanded it reaches every final at PINYIN_INITIAL_ONLY_FUZZY_FACTOR,
-            // so an explicit final in the same group costing that much or more would
-            // only walk the same position again, dearer.
+            // Once expanded it reaches every final at initialFactor, so an explicit final
+            // in the same group costing that much or more would only walk the same position
+            // again, dearer.
             const bool expandsAll =
                 !path.flags_.test(PinyinDictFlag::FullMatch) &&
                 std::any_of(finals.begin(), finals.end(), [](const auto &final) {
@@ -521,15 +595,39 @@ PinyinTriePositions traverseAlongPathOneStepBySyllables(
                  std::any_of(finals.begin(), finals.end(), [](const auto &final) {
                      return final.second.test(PinyinFuzzyFlag::Correction);
                  }));
+            size_t initialFactor = PINYIN_INITIAL_ONLY_FUZZY_FACTOR;
+            if (expandsAll) {
+                for (const auto &final : finals) {
+                    if (final.first == PinyinFinal::Invalid) {
+                        auto extra = final.second;
+                        if (singleLetterFullPinyin &&
+                            (syl.first == PinyinInitial::ZH ||
+                             syl.first == PinyinInitial::CH ||
+                             syl.first == PinyinInitial::SH)) {
+                            extra = extra.unset(PinyinFuzzyFlag::Z_ZH)
+                                         .unset(PinyinFuzzyFlag::C_CH)
+                                         .unset(PinyinFuzzyFlag::S_SH);
+                        }
+                        initialFactor += fuzzyFactor(
+                            extra, fullPinyin
+                                       ? PINYIN_SOUTHERN_BARE_FUZZY_FACTOR
+                                       : PINYIN_SOUTHERN_FUZZY_FACTOR);
+                        break;
+                    }
+                }
+            }
             for (auto final : finals) {
                 if (final.first == PinyinFinal::Invalid) {
                     if (!expandsAll) {
                         continue;
                     }
+                    const bool corr = isTypingError(final.second);
+                    const bool keyCorr =
+                        final.second.test(PinyinFuzzyFlag::Correction);
                     for (char test = PinyinEncoder::firstFinal;
                          test <= PinyinEncoder::lastFinal; test++) {
                         updateNext(static_cast<PinyinFinal>(test),
-                                   PINYIN_INITIAL_ONLY_FUZZY_FACTOR, pos);
+                                   initialFactor, pos, corr, keyCorr);
                     }
                     continue;
                 }
@@ -540,10 +638,12 @@ PinyinTriePositions traverseAlongPathOneStepBySyllables(
                                  PinyinFuzzyFlag::PartialFinal)) +
                              partialFinal;
                 }
-                if (expandsAll && factor >= PINYIN_INITIAL_ONLY_FUZZY_FACTOR) {
+                if (expandsAll && factor >= initialFactor) {
                     continue;
                 }
-                updateNext(final.first, factor, pos);
+                updateNext(final.first, factor, pos,
+                           isTypingError(final.second),
+                           final.second.test(PinyinFuzzyFlag::Correction));
             }
         }
     }
@@ -554,18 +654,20 @@ template <typename T>
 void matchWordsOnTrie(const PinyinTrie *userDict, const MatchedPinyinPath &path,
                       bool matchLongWord, const T &callback) {
     for (const auto &pr : path.triePositions()) {
-        uint64_t pos;
-        size_t fuzzies;
-        std::tie(pos, fuzzies) = pr;
+        uint64_t pos = pr.pos_;
+        const size_t fuzzies = pr.fuzzies_;
         const float extraCost = fuzzies * fuzzyCost;
-        // This is an inaccuration estimation, since fuzzies may contain real
-        // fuzzy pinyin. But since this value is 10, it is a good estimate.
-        // After all 10 fuzzies in a word is kinda impossible.
-        const bool isCorrection = fuzzies >= PINYIN_CORRECTION_FUZZY_FACTOR;
+        // zc fork: track typing-error flags directly rather than guessing from total
+        // fuzzies >= 10, which misclassified every 4+ letter abbreviation (4*3 = 12 >= 10)
+        // as a correction and caused PinyinContext to drop all 4+ letter abbreviation words
+        // outside the top nbest sentences.
+        const bool isCorrection = pr.isCorrection_;
+        const uint64_t keyCorrectionMask = pr.keyCorrectionMask_;
         if (matchLongWord) {
             path.trie()->foreach(
-                [userDict, &path, &callback, extraCost, isCorrection](
-                    PinyinTrie::value_type value, size_t len, uint64_t pos) {
+                [userDict, &path, &callback, extraCost, isCorrection,
+                 keyCorrectionMask](PinyinTrie::value_type value, size_t len,
+                                    uint64_t pos) {
                     std::string s;
                     s.reserve(len + (path.size() * 2));
                     path.trie()->suffix(s, len + (path.size() * 2), pos);
@@ -586,7 +688,7 @@ void matchWordsOnTrie(const PinyinTrie *userDict, const MatchedPinyinPath &path,
 
                         callback(encodedPinyin, hanzi,
                                  value + extraCost + overLengthCost,
-                                 isCorrection);
+                                 isCorrection, keyCorrectionMask);
                     }
                     return true;
                 },
@@ -599,7 +701,7 @@ void matchWordsOnTrie(const PinyinTrie *userDict, const MatchedPinyinPath &path,
             }
 
             path.trie()->foreach(
-                [&path, &callback, extraCost, isCorrection](
+                [&path, &callback, extraCost, isCorrection, keyCorrectionMask](
                     PinyinTrie::value_type value, size_t len, uint64_t pos) {
                     std::string s;
                     s.reserve(len + (path.size() * 2) + 1);
@@ -608,7 +710,7 @@ void matchWordsOnTrie(const PinyinTrie *userDict, const MatchedPinyinPath &path,
                     auto encodedPinyin = view.substr(0, path.size() * 2);
                     auto hanzi = view.substr((path.size() * 2) + 1);
                     callback(encodedPinyin, hanzi, value + extraCost,
-                             isCorrection);
+                             isCorrection, keyCorrectionMask);
                     return true;
                 },
                 pos);
@@ -655,7 +757,8 @@ bool PinyinDictionaryPrivate::matchWordsForOnePath(
     std::string key;
     auto foundOneWord = [&path, &prevNode, &matched, &context, &shadowing, &key](
                             std::string_view encodedPinyin, WordNode &word,
-                            float cost, bool isCorrection) {
+                            float cost, bool isCorrection,
+                            uint64_t keyCorrectionMask) {
         if (!shadowing.empty()) {
             key.assign(encodedPinyin);
             key.push_back(pinyinHanziSep);
@@ -666,9 +769,11 @@ bool PinyinDictionaryPrivate::matchWordsForOnePath(
                 }
             }
         }
-        if (isCorrection && context.keyCosts_ && !context.keyCosts_->empty()) {
+        if (keyCorrectionMask != 0 && context.keyCosts_ && !context.keyCosts_->empty()) {
             cost += keyCostAdjustment(context.graph_, path.path_, encodedPinyin,
-                                      *context.keyCosts_, context.keyCostOffset_);
+                                      keyCorrectionMask, *context.keyCosts_,
+                                      context.keyCostOffset_,
+                                      !context.spProfile_);
         }
         context.callback_(path.path_, word, cost,
                           std::make_unique<PinyinLatticeNodePrivate>(
@@ -692,9 +797,10 @@ bool PinyinDictionaryPrivate::matchWordsForOnePath(
             matchWordsOnTrie(
                 q->trie(PinyinDictionary::UserDict), path, matchLongWordEnabled,
                 [&items](std::string_view encodedPinyin, std::string_view hanzi,
-                         float cost, bool isCorrection) {
+                         float cost, bool isCorrection,
+                         uint64_t keyCorrectionMask) {
                     items.emplace_back(hanzi, cost, encodedPinyin,
-                                       isCorrection);
+                                       isCorrection, keyCorrectionMask);
                 });
         }
         for (auto &item : *result) {
@@ -703,16 +809,17 @@ bool PinyinDictionaryPrivate::matchWordsForOnePath(
                 continue;
             }
             foundOneWord(item.encodedPinyin_, item.word_, item.value_,
-                         item.isCorrection_);
+                         item.isCorrection_, item.keyCorrectionMask_);
         }
     } else {
         matchWordsOnTrie(
             q->trie(PinyinDictionary::UserDict), path, matchLongWord,
             [&foundOneWord](std::string_view encodedPinyin,
                             std::string_view hanzi, float cost,
-                            bool isCorrection) {
+                            bool isCorrection, uint64_t keyCorrectionMask) {
                 WordNode word(hanzi, InvalidWordIndex);
-                foundOneWord(encodedPinyin, word, cost, isCorrection);
+                foundOneWord(encodedPinyin, word, cost, isCorrection,
+                             keyCorrectionMask);
             });
     }
 
@@ -774,6 +881,8 @@ void PinyinDictionaryPrivate::findMatchesBetween(
         hasInnerPartialFinal(context) && !partialFinalLast
             ? PINYIN_T9_INNER_PARTIAL_FUZZY_FACTOR
             : 0;
+    const bool fullPinyin = !context.spProfile_;
+    const bool singleLetterFullPinyin = fullPinyin && pinyin.size() == 1;
     const MatchedPinyinPaths &prevMatchedPaths = matchedPathsMap[&prevNode];
     MatchedPinyinPaths newPaths;
     for (const auto &path : prevMatchedPaths) {
@@ -792,8 +901,9 @@ void PinyinDictionaryPrivate::findMatchesBetween(
                     path.trie(), path.size() + 1);
                 nodeCache.insert(context.hasher_.pathToPinyins(segmentPath),
                                  result);
-                result->triePositions_ =
-                    traverseAlongPathOneStepBySyllables(path, syls, partialFinal);
+                result->triePositions_ = traverseAlongPathOneStepBySyllables(
+                    path, syls, partialFinal, fullPinyin,
+                    singleLetterFullPinyin);
             } else {
                 result = *p;
                 assert(result->size_ == path.size() + 1);
@@ -808,7 +918,9 @@ void PinyinDictionaryPrivate::findMatchesBetween(
                                   path.flags_);
 
             newPaths.back().result_->triePositions_ =
-                traverseAlongPathOneStepBySyllables(path, syls, partialFinal);
+                traverseAlongPathOneStepBySyllables(path, syls, partialFinal,
+                                                    fullPinyin,
+                                                    singleLetterFullPinyin);
             // if there's nothing, pop it.
             if (newPaths.back().triePositions().empty()) {
                 newPaths.pop_back();

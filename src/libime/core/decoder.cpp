@@ -71,6 +71,33 @@ public:
     void backwardSearch(const SegmentGraph &graph, Lattice &l, size_t nbest,
                         float max, float min, size_t beamSize) const;
 
+    // zc fork: unified edge score for forwardSearch & backwardSearch:
+    // - Sink (to == nullptr): 0.0F for single-word paths; 0.30F * P(</s> | w) for multi-word paths.
+    // - First word from <s> beginState: 0.45F * sBos + 0.55F * sNull (keeps sBos outState for 3-grams).
+    float transitionScore(const SegmentGraphNode *start, LatticeNode &parent,
+                          const LatticeNode &node, State &outState) const {
+        if (node.to() == nullptr) {
+            outState = model_->nullState();
+            if (parent.from() != start &&
+                model_->endSentence() != model_->unknown()) {
+                State tmp;
+                return 0.30F * model_->score(parent.state(), node, tmp);
+            }
+            return 0.0F;
+        }
+        const float s = model_->score(parent.state(), node, outState);
+        if (node.from() == start &&
+            model_->beginSentence() != model_->unknown() &&
+            parent.state() != model_->nullState() &&
+            parent.state() == model_->beginState()) {
+            State dummy;
+            const float sNull =
+                model_->score(model_->nullState(), node, dummy);
+            return 0.45F * s + 0.55F * sNull;
+        }
+        return s;
+    }
+
     const Dictionary *dict_;
     const LanguageModelBase *model_;
 };
@@ -187,7 +214,8 @@ void DecoderPrivate::forwardSearch(
             float maxScore = -std::numeric_limits<float>::max();
             LatticeNode *maxNode = nullptr;
             State maxState;
-            bool isUnknown = model_->isNodeUnknown(node);
+            const bool isSink = (node.to() == nullptr);
+            bool isUnknown = !isSink && model_->isNodeUnknown(node);
             if (isUnknown) {
                 auto iter = unknownIdCache.find(from);
                 if (iter != unknownIdCache.end()) {
@@ -209,8 +237,9 @@ void DecoderPrivate::forwardSearch(
                     searchSize = lattice[from].size();
                 }
                 for (auto &parent : searchFrom | std::views::take(searchSize)) {
-                    auto score = parent.score() +
-                                 model_->score(parent.state(), node, state);
+                    const float score =
+                        parent.score() +
+                        transitionScore(start, parent, node, state);
                     if (score > maxScore) {
                         maxScore = score;
                         maxNode = &parent;
@@ -308,12 +337,14 @@ void DecoderPrivate::backwardSearch(const SegmentGraph &graph, Lattice &l,
                 } else {
                     searchSize = lattice[node->node_->from()].size();
                 }
+                const bool isSink = (node->node_->to() == nullptr);
                 for (auto &from : lattice[node->node_->from()] |
                                       std::views::take(searchSize)) {
-                    auto score =
-                        model_->score(from.state(), *node->node_, state) +
+                    const float score =
+                        transitionScore(&graph.start(), from, *node->node_,
+                                        state) +
                         node->node_->cost();
-                    if (&from != bos && score < min) {
+                    if (!isSink && &from != bos && score < min) {
                         continue;
                     }
                     std::shared_ptr<NBestNode> parent = newNBestNode(&from);

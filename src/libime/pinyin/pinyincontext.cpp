@@ -6,6 +6,7 @@
 #include "pinyincontext.h"
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstddef>
 #include <functional>
 #include <iterator>
@@ -36,6 +37,7 @@
 #include "libime/core/segmentgraph.h"
 #include "libime/core/userlanguagemodel.h"
 #include "libime/pinyin/constants.h"
+#include "pinyindata.h"
 #include "pinyindecoder.h"
 #include "pinyindecoder_p.h"
 #include "pinyinencoder.h"
@@ -166,6 +168,7 @@ public:
     mutable std::unordered_set<std::string> candidatesToCursorSet_;
     std::vector<fcitx::ScopedConnection> conn_;
     std::list<PinyinWordNode> contextWords_;
+    bool atSentenceStart_ = false;
 
     size_t alignCursorToNextSegment() const {
         FCITX_Q();
@@ -196,6 +199,14 @@ public:
         candidatesToCursorNeedUpdate_ = false;
         candidatesSet_.clear();
         candidatesToCursorSet_.clear();
+    }
+
+    // zc fork: discard cached lattice/matchState/segs whenever root LM state changes
+    // (prevents dangling WordNode* pointers into contextWords_ and stale <s> root state).
+    void resetDecodeCache() {
+        lattice_.clear();
+        matchState_.clear();
+        segs_ = SegmentGraph();
     }
 
     void updateCandidatesToCursor() const {
@@ -655,7 +666,11 @@ void PinyinContext::cancel() {
 State PinyinContext::state() const {
     FCITX_D();
     auto *model = d->ime_->model();
-    State state = model->nullState();
+    // zc fork: start from <s> when at sentence start with no context words and LM has <s>.
+    const bool hasBos = (model->beginSentence() != model->unknown());
+    State state = (d->atSentenceStart_ && d->contextWords_.empty() && hasBos)
+                      ? model->beginState()
+                      : model->nullState();
     for (const auto &word : d->contextWords_) {
         State temp;
         model->score(state, word, temp);
@@ -690,12 +705,9 @@ void PinyinContext::update() {
             start = d->selected_.back().back().offset_;
         }
         if (start != d->matchState_.keyCostOffset()) {
-            // Positions now mean something else: nodes that look the same carry costs of other keys.
-            if (!d->matchState_.keyCosts().empty()) {
-                d->lattice_.clear();
-                d->matchState_.clear();
-                d->segs_ = SegmentGraph();
-            }
+            // zc fork: always reset cached graph/lattice when selected offset changes,
+            // because root state() changed (e.g. <s> -> (<s>, w1)) even without keyCosts.
+            d->resetDecodeCache();
             d->matchState_.setKeyCostOffset(start);
         }
         SegmentGraph newGraph;
@@ -729,6 +741,96 @@ void PinyinContext::update() {
 
         const auto *bos = &graph.start();
 
+        // zc fork: on full pinyin, each covered bare-initial segment paid
+        // PINYIN_INITIAL_ONLY_FUZZY_FACTOR * log10(0.5); charge uncovered
+        // bare-initial segments the same in prefix adjustment so single chars
+        // (c=1) do not jump ahead of full 3-4 letter abbreviated words.
+        // Traverse only non-correction legal edges for both exactDistToEnd and
+        // bareToEnd so 2-letter Correction shortcut edges (e.g. bzd->zd/ze,
+        // zmy->my/mu, bhys->ys/ya) never collapse prefix distance or bare count.
+        const float bareInitialPenalty =
+            static_cast<float>(PINYIN_INITIAL_ONLY_FUZZY_FACTOR) *
+            std::log10(0.5F);
+        std::vector<size_t> exactDistToEnd(graph.size() + 1, 0);
+        std::vector<size_t> bareToEnd(graph.size() + 1, 0);
+        if (!useShuangpin()) {
+            const auto &baseMap = getPinyinMapV2();
+            const auto nonTypoFlags =
+                d->ime_->fuzzyFlags()
+                    .unset(PinyinFuzzyFlag::Correction)
+                    .unset(PinyinFuzzyFlag::EditTypo)
+                    .unset(PinyinFuzzyFlag::Transpose)
+                    .unset(PinyinFuzzyFlag::AdvancedTypo);
+            for (size_t pos = graph.size(); pos > 0; pos--) {
+                const size_t idx = pos - 1;
+                size_t bestExactDist = std::numeric_limits<size_t>::max();
+                size_t bestExactBare = std::numeric_limits<size_t>::max();
+                size_t bestAnyDist = std::numeric_limits<size_t>::max();
+                size_t bestAnyBare = std::numeric_limits<size_t>::max();
+                for (const auto &node : graph.nodes(idx)) {
+                    for (const auto &next : node.nexts()) {
+                        auto seg = graph.segment(node, next);
+                        if (seg.empty() || seg.starts_with('\'')) {
+                            bestExactDist = std::min(
+                                bestExactDist, exactDistToEnd[next.index()]);
+                            bestExactBare = std::min(bestExactBare,
+                                                     bareToEnd[next.index()]);
+                            bestAnyDist = std::min(bestAnyDist,
+                                                   exactDistToEnd[next.index()]);
+                            bestAnyBare =
+                                std::min(bestAnyBare, bareToEnd[next.index()]);
+                            continue;
+                        }
+                        const bool isInitial =
+                            seg.size() <= 2 &&
+                            PinyinEncoder::stringToInitial(std::string(seg)) !=
+                                PinyinInitial::Invalid;
+                        bool hasBaseSyllable = false;
+                        bool isExactComplete = false;
+                        if (seg != "m" && seg != "n" && seg != "r") {
+                            auto [b, e] = baseMap.equal_range(seg);
+                            for (auto it = b; it != e; ++it) {
+                                if (it->flags() != PinyinFuzzyFlag::None &&
+                                    ((it->initial() == PinyinInitial::Zero &&
+                                      it->final() == PinyinFinal::NG) ||
+                                     it->final() == PinyinFinal::Zero)) {
+                                    continue;
+                                }
+                                if (it->flags() == PinyinFuzzyFlag::None) {
+                                    isExactComplete = true;
+                                    hasBaseSyllable = true;
+                                    break;
+                                }
+                                if (nonTypoFlags.test(it->flags())) {
+                                    hasBaseSyllable = true;
+                                }
+                            }
+                        }
+                        const bool isBare = isInitial && !isExactComplete;
+                        const bool isNonCorrectionEdge =
+                            isInitial || hasBaseSyllable;
+                        const size_t candDist =
+                            exactDistToEnd[next.index()] + 1;
+                        const size_t candBare =
+                            bareToEnd[next.index()] + (isBare ? 1 : 0);
+                        bestAnyDist = std::min(bestAnyDist, candDist);
+                        bestAnyBare = std::min(bestAnyBare, candBare);
+                        if (isNonCorrectionEdge) {
+                            bestExactDist = std::min(bestExactDist, candDist);
+                            bestExactBare = std::min(bestExactBare, candBare);
+                        }
+                    }
+                }
+                if (bestExactDist != std::numeric_limits<size_t>::max()) {
+                    exactDistToEnd[idx] = bestExactDist;
+                    bareToEnd[idx] = bestExactBare;
+                } else if (bestAnyDist != std::numeric_limits<size_t>::max()) {
+                    exactDistToEnd[idx] = bestAnyDist;
+                    bareToEnd[idx] = bestAnyBare;
+                }
+            }
+        }
+
         auto beginSize = d->candidates_.size();
         for (size_t i = graph.size(); i > 0; i--) {
             float min = 0;
@@ -740,8 +842,13 @@ void PinyinContext::update() {
             // a dictionary word match.
             // Add all words that does not contain pinyin correction.
             for (const auto &graphNode : graph.nodes(i)) {
-                auto distance = graph.distanceToEnd(graphNode);
-                auto adjust = static_cast<float>(distance) * distancePenalty;
+                auto distance = useShuangpin()
+                                    ? graph.distanceToEnd(graphNode)
+                                    : exactDistToEnd[graphNode.index()];
+                auto adjust =
+                    static_cast<float>(distance) * distancePenalty +
+                    static_cast<float>(bareToEnd[graphNode.index()]) *
+                        bareInitialPenalty;
                 for (const auto &latticeNode : d->lattice_.nodes(&graphNode)) {
                     if (latticeNode.from() == bos &&
                         !static_cast<const PinyinLatticeNode &>(latticeNode)
@@ -758,8 +865,13 @@ void PinyinContext::update() {
 
             // Filter correction word based on score
             for (const auto &graphNode : graph.nodes(i)) {
-                auto distance = graph.distanceToEnd(graphNode);
-                auto adjust = static_cast<float>(distance) * distancePenalty;
+                auto distance = useShuangpin()
+                                    ? graph.distanceToEnd(graphNode)
+                                    : exactDistToEnd[graphNode.index()];
+                auto adjust =
+                    static_cast<float>(distance) * distancePenalty +
+                    static_cast<float>(bareToEnd[graphNode.index()]) *
+                        bareInitialPenalty;
                 for (const auto &latticeNode : d->lattice_.nodes(&graphNode)) {
                     if (latticeNode.from() == bos &&
                         static_cast<const PinyinLatticeNode &>(latticeNode)
@@ -779,8 +891,13 @@ void PinyinContext::update() {
 
             // This part is the phrase that's constructable from lattice.
             for (const auto &graphNode : graph.nodes(i)) {
-                auto distance = graph.distanceToEnd(graphNode);
-                auto adjust = static_cast<float>(distance) * distancePenalty;
+                auto distance = useShuangpin()
+                                    ? graph.distanceToEnd(graphNode)
+                                    : exactDistToEnd[graphNode.index()];
+                auto adjust =
+                    static_cast<float>(distance) * distancePenalty +
+                    static_cast<float>(bareToEnd[graphNode.index()]) *
+                        bareInitialPenalty;
                 for (const auto &latticeNode : d->lattice_.nodes(&graphNode)) {
                     if (latticeNode.from() != bos &&
                         latticeNode.score() > min &&
@@ -843,6 +960,52 @@ void PinyinContext::update() {
                     duplicateByRange.insert(std::move(byRange));
                     return false;
                 });
+            // zc fork: for bare 2-letter digraph initials (sh/zh/ch), keep the top
+            // single character at #1 and surface only the top 4 2-char s'h/z'h/c'h
+            // abbreviations (#2..#5) so common single characters (说/时/上/事,
+            // 中/在/主/知, 成/长/常/车) remain visible right at #6+.
+            const auto segData = graph.data();
+            if (!useShuangpin() && segData.size() == 2 &&
+                (segData == "sh" || segData == "zh" || segData == "ch")) {
+                constexpr size_t maxPromotedMulti = 4;
+                auto isSingle = [](const SentenceResult &cand) {
+                    return cand.sentence().size() == 1 &&
+                           cand.sentence()
+                                   .front()
+                                   ->as<PinyinLatticeNode>()
+                                   .encodedPinyin()
+                                   .size() == 2;
+                };
+                if (std::any_of(d->candidates_.begin(), d->candidates_.end(),
+                                [&](const SentenceResult &c) {
+                                    return !isSingle(c);
+                                })) {
+                    std::vector<SentenceResult> firstSingle, promotedMulti, rest;
+                    firstSingle.reserve(1);
+                    promotedMulti.reserve(maxPromotedMulti);
+                    rest.reserve(d->candidates_.size());
+                    for (auto &cand : d->candidates_) {
+                        if (!isSingle(cand) &&
+                            promotedMulti.size() < maxPromotedMulti) {
+                            promotedMulti.push_back(std::move(cand));
+                        } else if (isSingle(cand) && firstSingle.empty()) {
+                            firstSingle.push_back(std::move(cand));
+                        } else {
+                            rest.push_back(std::move(cand));
+                        }
+                    }
+                    d->candidates_.clear();
+                    for (auto &c : firstSingle) {
+                        d->candidates_.push_back(std::move(c));
+                    }
+                    for (auto &c : promotedMulti) {
+                        d->candidates_.push_back(std::move(c));
+                    }
+                    for (auto &c : rest) {
+                        d->candidates_.push_back(std::move(c));
+                    }
+                }
+            }
         }
 
         d->candidatesToCursorNeedUpdate_ = true;
@@ -1132,21 +1295,37 @@ void PinyinContext::learn() {
                                                std::move(newSentence));
 }
 
+void PinyinContext::setAtSentenceStart(bool atStart) {
+    FCITX_D();
+    if (d->atSentenceStart_ != atStart) {
+        d->atSentenceStart_ = atStart;
+        d->resetDecodeCache();
+    }
+}
+
+bool PinyinContext::atSentenceStart() const {
+    FCITX_D();
+    return d->atSentenceStart_;
+}
+
 void PinyinContext::setContextWords(
     const std::vector<std::string> &contextWords) {
     FCITX_D();
+    d->resetDecodeCache();
     d->contextWords_.clear();
     appendContextWords(contextWords);
 }
 
 void PinyinContext::clearContextWords() {
     FCITX_D();
+    d->resetDecodeCache();
     d->contextWords_.clear();
 }
 
 void PinyinContext::appendContextWords(
     const std::vector<std::string> &contextWords) {
     FCITX_D();
+    d->resetDecodeCache();
 
     size_t needed = LanguageModel::maxOrder() - 1;
 
@@ -1173,6 +1352,7 @@ std::vector<std::string> PinyinContext::contextWords() const {
 void PinyinContext::setContextWordsWithPinyin(
     const std::vector<HistoryBigram::WordWithCode> &contextWordsWithPinyin) {
     FCITX_D();
+    d->resetDecodeCache();
     d->contextWords_.clear();
     appendContextWordsWithPinyin(contextWordsWithPinyin);
 }
@@ -1180,6 +1360,7 @@ void PinyinContext::setContextWordsWithPinyin(
 void PinyinContext::appendContextWordsWithPinyin(
     const std::vector<HistoryBigram::WordWithCode> &contextWordsWithPinyin) {
     FCITX_D();
+    d->resetDecodeCache();
 
     size_t needed = LanguageModel::maxOrder() - 1;
 

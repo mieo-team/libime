@@ -25,7 +25,15 @@
 
 namespace libime {
 
-using PinyinTriePosition = std::pair<uint64_t, size_t>;
+struct PinyinTriePosition {
+    uint64_t pos_;
+    size_t fuzzies_;
+    bool isCorrection_ = false;
+    // zc fork: bit i is set iff syllable i actually paid PINYIN_CORRECTION_FUZZY_FACTOR
+    // (10 fuzzies) via PinyinFuzzyFlag::Correction, so keyCostAdjustment never refunds
+    // non-Correction fuzzy syllables (F_H/L_N/L_R/V_U) in the same word.
+    uint64_t keyCorrectionMask_ = 0;
+};
 using PinyinTriePositions = std::vector<PinyinTriePosition>;
 
 // Matching result for a specific PinyinTrie.
@@ -45,13 +53,16 @@ struct MatchedPinyinTrieNodes {
 // adjustment score.
 struct PinyinMatchResult {
     PinyinMatchResult(std::string_view s, float value,
-                      std::string_view encodedPinyin, bool isCorrection)
+                      std::string_view encodedPinyin, bool isCorrection,
+                      uint64_t keyCorrectionMask = 0)
         : word_(s, InvalidWordIndex), value_(value),
-          encodedPinyin_(encodedPinyin), isCorrection_(isCorrection) {}
+          encodedPinyin_(encodedPinyin), isCorrection_(isCorrection),
+          keyCorrectionMask_(keyCorrectionMask) {}
     WordNode word_;
     float value_ = 0.0F;
     std::string encodedPinyin_;
     bool isCorrection_ = false;
+    uint64_t keyCorrectionMask_ = 0;
 };
 
 // class to store current SegmentGraphPath leads to this match and the match

@@ -53,6 +53,16 @@ int PinyinRepair::splitCost(std::string_view input) {
 std::vector<std::string> PinyinRepair::variants(
     std::string_view input,
     const std::unordered_map<char, std::vector<char>> &neighbours) {
+    // zc fork: a vowel-free string of valid initials is a pure abbreviation (wsm, bzd, bhys,
+    // jtwsqcf); generating one-edit vowel substitutions wastes ~45ms/keystroke and risks
+    // hijacking short abbreviations (nj->你, dr->的). Any multi-syllable full-pinyin input
+    // with one typing slip still retains at least one vowel (a/e/i/o/u/v).
+    if (std::ranges::none_of(input, [](char ch) {
+            return ch == 'a' || ch == 'e' || ch == 'i' || ch == 'o' ||
+                   ch == 'u' || ch == 'v';
+        })) {
+        return {};
+    }
     const int cost = splitCost(input);
     if (cost == 0) {
         return {};
@@ -75,6 +85,12 @@ std::vector<std::string> PinyinRepair::variants(
         return v.size() < len && vc > 0 && cost - vc <= 1;
     });
     return out;
+}
+
+void PinyinRepair::setContext(bool atSentenceStart,
+                              const std::vector<std::string> &contextWords) {
+    context_->setAtSentenceStart(atSentenceStart);
+    context_->setContextWords(contextWords);
 }
 
 std::pair<std::string, float> PinyinRepair::decode(const std::string &variant) {

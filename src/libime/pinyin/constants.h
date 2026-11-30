@@ -23,6 +23,14 @@ constexpr int PINYIN_EDIT_TYPO_FUZZY_FACTOR = 10;
 // with every other fuzzy flag. At 1 the flat fuzzy broke 24 of 1088 correctly
 // typed sentences; at 3 it breaks 2 and keeps 99% of what it corrects.
 constexpr int PINYIN_FLAT_FUZZY_FACTOR = 3;
+// zc fork: l/n, f/h, l/r each cost this many fuzzies on explicit-final syllables
+// (fa/ha, nan/lan, ren/len), matching flat fuzzy scale.
+constexpr int PINYIN_SOUTHERN_FUZZY_FACTOR = 3;
+// zc fork: l/n, f/h, l/r on a bare-initial syllable in 26-key full pinyin.
+// Charging 8 fuzzies (-2.408 log10) keeps southern fuzzy as a fallback without
+// letting high-frequency written f*/l* words (发布/分别/方便/发表/良好/开发)
+// bury exact abbreviations (hb->好吧, nh->你好, kh->开会).
+constexpr int PINYIN_SOUTHERN_BARE_FUZZY_FACTOR = 8;
 // zc fork: a syllable typed as its initial only. At 1 a mistyped last letter was
 // read as one more abbreviated character; 3 corrects more swaps and omissions
 // without losing mixed abbreviations, 5 starts to.

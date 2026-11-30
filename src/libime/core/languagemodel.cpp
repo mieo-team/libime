@@ -151,8 +151,8 @@ public:
     }
 
     std::shared_ptr<const StaticLanguageModelFile> file_;
-    State beginState_;
-    State nullState_;
+    State beginState_{};
+    State nullState_{};
     float unknown_ =
         std::log10(DEFAULT_LANGUAGE_MODEL_UNKNOWN_PROBABILITY_PENALTY);
 };

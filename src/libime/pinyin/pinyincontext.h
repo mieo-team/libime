@@ -141,6 +141,10 @@ public:
     /// Opaque language model state.
     State state() const;
 
+    /// Whether the context starts at a sentence boundary (uses <s> when present in LM).
+    void setAtSentenceStart(bool atStart);
+    bool atSentenceStart() const;
+
     /**
      * Set context words for better prediction.
      * @param contextWords The context words.

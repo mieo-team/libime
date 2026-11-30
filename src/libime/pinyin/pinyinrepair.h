@@ -44,6 +44,13 @@ public:
              const std::unordered_map<char, std::vector<char>> &neighbours);
 
     /**
+     * Synchronize sentence-start flag and preceding context words with the caller's context
+     * so repaired candidates are scored on the same LM baseline.
+     */
+    void setContext(bool atSentenceStart,
+                    const std::vector<std::string> &contextWords);
+
+    /**
      * The first candidate for `variant` and its score, already charged the repair penalty so
      * it compares directly with the input's own first candidate. Empty text when there is none.
      */

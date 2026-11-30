@@ -124,12 +124,28 @@ struct LongestMatchResult {
     bool isCompletePinyin;
 };
 
+// zc fork: getPinyinMapV2() blindly applies L_N/L_R to the zero-initial
+// interjection "ng" (producing bogus "lg" and "rg" -> Zero/NG) and to bare
+// "n" (producing "l" -> N/Zero), and PinyinCorrectionProfile can also mutate
+// bare m/n/r into single-letter Zero-final entries. Ignore all non-exact
+// interjection entries so abbreviations like rg->如果 and lg->老公 are never
+// swallowed as "ng" (嗯/唔/唵/㕶) when southern fuzzy is enabled.
+static bool isBogusInterjectionFuzzy(const PinyinEntry &item) {
+    return item.flags() != PinyinFuzzyFlag::None &&
+           ((item.initial() == PinyinInitial::Zero &&
+             item.final() == PinyinFinal::NG) ||
+            item.final() == PinyinFinal::Zero);
+}
+
 bool hasMatchInMap(const PinyinMap &map, std::string_view range,
                    PinyinFuzzyFlags flags) {
     auto iterPair = map.equal_range(range);
     if (iterPair.first != iterPair.second) {
         for (const auto &item :
              std::ranges::subrange(iterPair.first, iterPair.second)) {
+            if (isBogusInterjectionFuzzy(item)) {
+                continue;
+            }
             if (flags.test(item.flags())) {
                 // do not consider m/n/r as complete pinyin
                 return true;
@@ -249,6 +265,14 @@ PinyinEncoder::parseUserPinyin(std::string userPinyin,
             if (!valid || !isCompletePinyin) {
                 result.addNext(top, top + str.size());
                 q.push(top + str.size());
+                // zc fork: bare zh/ch/sh can also be two one-letter initials
+                // (z'h, c'h, s'h), e.g. sh->时候/上海, zh->最后/之后, ch->场合/车祸,
+                // jttqzh->今天天气真好.
+                if (valid && !isCompletePinyin && str.size() == 2 &&
+                    (str == "zh" || str == "ch" || str == "sh")) {
+                    result.addNext(top, top + 1);
+                    q.push(top + 1);
+                }
             } else {
                 // check fuzzy seg
                 // pinyin may end with aegimnoruv(h)
@@ -341,11 +365,12 @@ PinyinEncoder::parseUserPinyin(std::string userPinyin,
                             }
                         }
                     } else if (nextPinyin.size() == 2 &&
-                               flags.test(PinyinFuzzyFlag::InnerShort) &&
+                               (flags.test(PinyinFuzzyFlag::InnerShort) ||
+                                fuzzyFlags.test(PinyinFuzzyFlag::Inner)) &&
                                nextPinyin == "ng") {
-                        // Handle ng -> n'g, the condition is so simple so
-                        // we don't make it go through the inner segment
-                        // lookup.
+                        // zc fork: also allow ng -> n'g under Inner so common
+                        // abbreviations (ng->那个/哪个, tmxhng->他们喜欢那个)
+                        // are not swallowed by the rare interjection syllable ng.
                         result.addNext(top, top + 1);
                         result.addNext(top + 1, top + 2);
                     }
@@ -794,6 +819,9 @@ stringToSyllablesImpl(std::string_view pinyinView, const PinyinMap &map,
         auto iterPair = map.equal_range(pinyin);
         for (const auto &item :
              std::ranges::subrange(iterPair.first, iterPair.second)) {
+            if (isBogusInterjectionFuzzy(item)) {
+                continue;
+            }
             if (flags.test(item.flags())) {
                 getFuzzy(result, {item.initial(), item.final()}, flags,
                          /*isSp=*/false,
