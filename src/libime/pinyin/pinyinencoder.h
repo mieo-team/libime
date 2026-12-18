@@ -79,6 +79,12 @@ enum class PinyinFuzzyFlag {
      * from the correction profile (typoedits.h) and replace libime's hand-written swap phases.
      */
     Transpose = 1 << 23,
+    /**
+     * zc fork: on 3-16 letter inputs without i/u/v that cannot be segmented into full
+     * syllables, add bare-initial + zero-initial split edges on two-letter Ca/Ce/Co
+     * syllables (e.g. nha -> n'h'a). Off by default so callers opt in explicitly.
+     */
+    AbbrCvSplit = 1 << 24,
 };
 
 using PinyinFuzzyFlags = fcitx::Flags<PinyinFuzzyFlag>;
