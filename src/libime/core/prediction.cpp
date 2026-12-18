@@ -83,25 +83,66 @@ Prediction::predictWithScore(const State &state,
     std::unordered_set<std::string> words;
 
     if (auto file = d->model_->languageModelFile()) {
+        const auto &trie = file->predictionTrie();
+        // zc fork: query two-word context "w1\tw2|" and single-word "w2|" with
+        // independent per-tier quotas. Because DATrie::foreach enumerates keys
+        // in byte-lexicographic order rather than score order, scan the prefix
+        // bucket and retain the top tierCap (max(maxSize, 32)) entries by
+        // stored trie score before 3-gram re-ranking; skip special markers.
+        const size_t tierCap =
+            maxSize > 0 ? std::max<size_t>(maxSize, 32) : 0;
+        auto collect = [&trie, &words, tierCap](const std::string &prefix) {
+            std::vector<std::pair<std::string, float>> tierItems;
+            trie.foreach(prefix,
+                         [&trie, &tierItems](DATrie<float>::value_type val,
+                                             size_t len,
+                                             DATrie<float>::position_type pos) {
+                             std::string buf;
+                             trie.suffix(buf, len, pos);
+                             if (!buf.empty() && buf != "<unk>" &&
+                                 buf != "<s>" && buf != "</s>") {
+                                 tierItems.emplace_back(std::move(buf), val);
+                             }
+                             return true;
+                         });
+            if (tierCap > 0 && tierItems.size() > tierCap) {
+                std::partial_sort(
+                    tierItems.begin(), tierItems.begin() + tierCap,
+                    tierItems.end(), [](const auto &lhs, const auto &rhs) {
+                        if (lhs.second != rhs.second) {
+                            return lhs.second > rhs.second;
+                        }
+                        return lhs.first < rhs.first;
+                    });
+                tierItems.resize(tierCap);
+            }
+            for (auto &item : tierItems) {
+                words.emplace(std::move(item.first));
+            }
+        };
+        if (sentence.size() >= 2 && !sentence[sentence.size() - 2].empty() &&
+            !sentence.back().empty()) {
+            std::string biSearch;
+            biSearch.reserve(sentence[sentence.size() - 2].size() +
+                             sentence.back().size() + 2);
+            biSearch.append(sentence[sentence.size() - 2]);
+            biSearch.push_back('\t');
+            biSearch.append(sentence.back());
+            biSearch.push_back('|');
+            collect(biSearch);
+        }
         std::string search = "<unk>";
         if (!sentence.empty()) {
             search = sentence.back();
         }
         search += "|";
-        const auto &trie = file->predictionTrie();
-        trie.foreach(search, [&trie, &words,
-                              maxSize](DATrie<float>::value_type, size_t len,
-                                       DATrie<float>::position_type pos) {
-            std::string buf;
-            trie.suffix(buf, len, pos);
-            words.emplace(std::move(buf));
-
-            return maxSize <= 0 || words.size() < maxSize;
-        });
+        collect(search);
     }
 
     if (d->bigram_) {
-        d->bigram_->fillPredict(words, sentence, maxSize);
+        const size_t historyCap =
+            maxSize > 0 ? words.size() + std::max<size_t>(maxSize, 32) : 0;
+        d->bigram_->fillPredict(words, sentence, historyCap);
     }
 
     std::vector<std::pair<std::string, float>> temps;
