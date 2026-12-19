@@ -155,6 +155,39 @@ bool hasMatchInMap(const PinyinMap &map, std::string_view range,
     return false;
 }
 
+static bool isExactFullSyllableForAbbr(std::string_view seg) {
+    if (seg.empty() || seg == "m" || seg == "n" || seg == "r" ||
+        seg == "ng" || seg == "hm" || seg == "hng") {
+        return false;
+    }
+    return hasMatchInMap(getPinyinMapV2(), seg, PinyinFuzzyFlag::None);
+}
+
+static bool shouldEnableAbbrCvSplit(std::string_view pinyin) {
+    if (pinyin.size() < 3 || pinyin.size() > 16) {
+        return false;
+    }
+    for (char ch : pinyin) {
+        if (ch < 'a' || ch > 'z' || ch == 'i' || ch == 'u' || ch == 'v') {
+            return false;
+        }
+    }
+    std::array<bool, 17> reach{};
+    reach[0] = true;
+    const size_t n = pinyin.size();
+    for (size_t i = 0; i < n; ++i) {
+        if (!reach[i]) {
+            continue;
+        }
+        for (size_t len = 1; len <= 6 && i + len <= n; ++len) {
+            if (isExactFullSyllableForAbbr(pinyin.substr(i, len))) {
+                reach[i + len] = true;
+            }
+        }
+    }
+    return !reach[n];
+}
+
 template <typename Iter>
 LongestMatchResult longestMatch(Iter iter, Iter end, PinyinFuzzyFlags flags,
                                 const PinyinMap &map) {
@@ -228,6 +261,9 @@ PinyinEncoder::parseUserPinyin(std::string userPinyin,
     }
 
     const auto &pinyinMap = profile ? profile->pinyinMap() : getPinyinMapV2();
+    // zc fork: opt-in Ca/Ce/Co split for unsegmentable 3-16 letter pure abbreviations.
+    const bool abbrCvSplit = flags.test(PinyinFuzzyFlag::AbbrCvSplit) &&
+                             shouldEnableAbbrCvSplit(pinyin);
 
     std::priority_queue<size_t, std::vector<size_t>, std::greater<>> q;
     q.push(0);
@@ -373,6 +409,15 @@ PinyinEncoder::parseUserPinyin(std::string userPinyin,
                         // are not swallowed by the rare interjection syllable ng.
                         result.addNext(top, top + 1);
                         result.addNext(top + 1, top + 2);
+                    }
+                    if (abbrCvSplit && nextPinyin.size() == 2 &&
+                        nextPinyin[0] != 'a' && nextPinyin[0] != 'e' &&
+                        nextPinyin[0] != 'o' &&
+                        (nextPinyin[1] == 'a' || nextPinyin[1] == 'e' ||
+                         nextPinyin[1] == 'o') &&
+                        isExactFullSyllableForAbbr(nextPinyin)) {
+                        result.addNext(top, top + 1);
+                        q.push(top + 1);
                     }
                 }
             }

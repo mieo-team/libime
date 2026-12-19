@@ -371,13 +371,21 @@ ShuangpinProfile::ShuangpinProfile(
         static const char *digits = "22233344455566677778889999";
         auto code = [](std::string_view s) {
             std::string r;
-            for (char ch : s) r.push_back(digits[ch - 'a']);
+            for (char ch : s) {
+                if (ch < 'a' || ch > 'z') {
+                    return std::string{};
+                }
+                r.push_back(digits[ch - 'a']);
+            }
             return r;
         };
         // Each spelling is keyed by its digits and by its letters: a reading picked from the bar
         // replaces digits with letters, and the rest of the input stays digits.
         auto add = [d, &code](const std::string &letters, PinyinSyllable syl, PinyinFuzzyFlags flag) {
             for (const auto &key : {code(letters), letters}) {
+                if (key.empty()) {
+                    continue;
+                }
                 auto &pys = d->spTable_[key];
                 bool found = false;
                 for (const auto &[s, f] : pys) found |= s == syl && f == flag;
