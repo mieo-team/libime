@@ -7,6 +7,7 @@
 #include <unistd.h>
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -15,6 +16,7 @@
 #include <iostream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -41,6 +43,7 @@ struct ParseOptions {
     float minGain = 0.40F;
     bool hasTrigramFilter = false;
     float trigramFilter = 0.0F;
+    std::unordered_map<std::string, unsigned long> prefixQuotas;
 };
 
 using GroupedMap =
@@ -50,13 +53,14 @@ void usage(const char *argv0) {
     std::cout
         << "Usage: " << argv0
         << " [-f <score>] [-s <maxSize>] [-c <condScore>] [-P <minPrefixScore>]"
-           " [-t <triMaxSize>] [-g <minGain>] [-F <triScore>]"
+           " [-Q <quotaFile>] [-t <triMaxSize>] [-g <minGain>] [-F <triScore>]"
            " <model.lm> <source.arpa> <dest>\n"
         << " -d <source.lm.predict> <dest>\n"
         << " -f: Set 2-gram joint score filter\n"
         << " -s: Set max number of predictions per 1-word context\n"
         << " -c: Rescue in-vocab 2-grams with log10 P(w2|w1) > condScore\n"
         << " -P: Min unigram log10 P(w1) required for -c rescue (default -5.65)\n"
+        << " -Q: Per-prefix quota TSV file (<word>\\t<maxCount>, >0; bypasses -f)\n"
         << " -t: Enable 2-word context (w1\\tw2|w3) from 3-grams with max size\n"
         << " -g: Min log10 conditional gain P(w3|w1,w2)-P(w3|w2) (default 0.4)\n"
         << " -F: Set 3-gram joint score filter (default: -f minus 0.5)\n"
@@ -89,9 +93,92 @@ size_t splitWhitespaceTokens(std::string_view line,
     return count;
 }
 
-void insertGroupedDeterministic(libime::DATrie<float> &trie,
-                                const GroupedMap &grouped,
-                                unsigned long maxPerContext) {
+// zc fork: load per-prefix quota TSV (<word>\t<maxCount>, count > 0).
+bool loadPrefixQuotas(const char *path,
+                      std::unordered_map<std::string, unsigned long> &out) {
+    if (path == nullptr || path[0] == '\0') {
+        std::cerr << "Error: Empty prefix quota file path\n";
+        return false;
+    }
+    std::ifstream fin(path, std::ios::in | std::ios::binary);
+    if (!fin.is_open() || !fin) {
+        std::cerr << "Error: Failed to open prefix quota file: " << path
+                  << '\n';
+        return false;
+    }
+
+    std::unordered_map<std::string, unsigned long> parsed;
+    std::string lineBuf;
+    size_t lineNo = 0;
+    while (std::getline(fin, lineBuf)) {
+        ++lineNo;
+        std::string_view raw(lineBuf);
+        if (lineNo == 1 && raw.starts_with("\xEF\xBB\xBF")) {
+            raw.remove_prefix(3);
+        }
+        if (!raw.empty() && raw.back() == '\r') {
+            raw.remove_suffix(1);
+        }
+        const size_t firstNonSpace = raw.find_first_not_of(' ');
+        if (firstNonSpace == std::string_view::npos ||
+            raw[firstNonSpace] == '#') {
+            continue;
+        }
+
+        const size_t tabPos = raw.find('\t');
+        if (tabPos == std::string_view::npos ||
+            raw.find('\t', tabPos + 1) != std::string_view::npos) {
+            std::cerr << "Error: Invalid format in prefix quota file " << path
+                      << ":" << lineNo << " (expected <word>\\t<count>)\n";
+            return false;
+        }
+
+        const std::string_view prefix = raw.substr(0, tabPos);
+        if (prefix.empty() ||
+            prefix.find_first_of(FCITX_WHITESPACE) != std::string_view::npos ||
+            isInvalidPredictToken(prefix)) {
+            std::cerr << "Error: Invalid prefix token in prefix quota file "
+                      << path << ":" << lineNo << '\n';
+            return false;
+        }
+
+        const std::string_view countView =
+            fcitx::stringutils::trimView(raw.substr(tabPos + 1));
+        if (countView.empty() ||
+            !std::ranges::all_of(countView, [](char ch) {
+                return ch >= '0' && ch <= '9';
+            })) {
+            std::cerr << "Error: Invalid quota count in prefix quota file "
+                      << path << ":" << lineNo << '\n';
+            return false;
+        }
+
+        unsigned long quota = 0;
+        const auto [ptr, ec] = std::from_chars(
+            countView.data(), countView.data() + countView.size(), quota);
+        if (ec != std::errc() || ptr != countView.data() + countView.size() ||
+            quota == 0) {
+            std::cerr << "Error: Quota count must be > 0 in prefix quota file "
+                      << path << ":" << lineNo << '\n';
+            return false;
+        }
+        parsed[std::string(prefix)] = quota;
+    }
+
+    if (fin.bad() || (!fin.eof() && fin.fail())) {
+        std::cerr << "Error: Failed while reading prefix quota file: " << path
+                  << '\n';
+        return false;
+    }
+
+    out = std::move(parsed);
+    return true;
+}
+
+void insertGroupedDeterministic(
+    libime::DATrie<float> &trie, const GroupedMap &grouped,
+    unsigned long maxPerContext,
+    const std::unordered_map<std::string, unsigned long> *quotas = nullptr) {
     std::vector<const std::string *> keys;
     keys.reserve(grouped.size());
     for (const auto &entry : grouped) {
@@ -110,8 +197,14 @@ void insertGroupedDeterministic(libime::DATrie<float> &trie,
             }
             return lhs.first < rhs.first;
         });
-        if (maxPerContext > 0 && result.size() > maxPerContext) {
-            result.resize(maxPerContext);
+        unsigned long effectiveMax = maxPerContext;
+        if (quotas != nullptr) {
+            if (const auto qIt = quotas->find(*ctxKey); qIt != quotas->end()) {
+                effectiveMax = qIt->second;
+            }
+        }
+        if (effectiveMax > 0 && result.size() > effectiveMax) {
+            result.resize(effectiveMax);
         }
         for (const auto &cand : result) {
             trie.set(*ctxKey + "|" + cand.first, cand.second);
@@ -206,10 +299,14 @@ int parse(const char *modelFile, const char *arpa, const char *output,
                 const float p1 = model.score(model.nullState(), n1, st1);
                 const float p2 = model.score(st1, n2, st2);
                 const float s = p1 + p2;
+                const bool inVocabPair = !model.isUnknown(idx1, w1) &&
+                                         !model.isUnknown(n2.idx(), w2);
+                const bool quotaAdmitted =
+                    inVocabPair && !opts.prefixQuotas.empty() &&
+                    opts.prefixQuotas.contains(std::string(w1));
                 bool rescued = false;
-                if (s <= opts.filter && opts.hasCondFilter &&
-                    !model.isUnknown(idx1, w1) &&
-                    !model.isUnknown(n2.idx(), w2)) {
+                if (s <= opts.filter && !quotaAdmitted && opts.hasCondFilter &&
+                    inVocabPair) {
                     State uniDummy;
                     if (p1 >= opts.minPrefixScore && p2 > opts.condFilter) {
                         const float p2Uni =
@@ -222,7 +319,7 @@ int parse(const char *modelFile, const char *arpa, const char *output,
                         rescued = (p2 - p2Uni) >= 3.30F;
                     }
                 }
-                if (s > opts.filter || rescued) {
+                if (s > opts.filter || quotaAdmitted || rescued) {
                     auto [it, inserted] =
                         word[std::string(w1)].emplace(std::string(w2), s);
                     if (!inserted && s > it->second) {
@@ -269,7 +366,9 @@ int parse(const char *modelFile, const char *arpa, const char *output,
             }
         }
 
-        insertGroupedDeterministic(trie, word, opts.maxSize);
+        insertGroupedDeterministic(
+            trie, word, opts.maxSize,
+            opts.prefixQuotas.empty() ? nullptr : &opts.prefixQuotas);
         if (opts.trigramMaxSize > 0) {
             insertGroupedDeterministic(trie, trigramWord, opts.trigramMaxSize);
         }
@@ -363,7 +462,7 @@ int main(int argc, char *argv[]) {
     int c;
     ParseOptions opts;
     bool doDump = false;
-    while ((c = getopt(argc, argv, "df:s:c:P:t:g:F:h")) != -1) {
+    while ((c = getopt(argc, argv, "df:s:c:P:Q:t:g:F:h")) != -1) {
         switch (c) {
         case 'd':
             doDump = true;
@@ -380,6 +479,11 @@ int main(int argc, char *argv[]) {
             break;
         case 'P':
             opts.minPrefixScore = std::stof(optarg);
+            break;
+        case 'Q':
+            if (!loadPrefixQuotas(optarg, opts.prefixQuotas)) {
+                return 1;
+            }
             break;
         case 't':
             opts.trigramMaxSize = std::stoul(optarg);

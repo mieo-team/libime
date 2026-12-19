@@ -42,6 +42,17 @@ if (ENABLE_DATA)
     add_dependencies(testtableime_unit lm)
 endif()
 
+if (ENABLE_TOOLS)
+    add_executable(testprediction_cli testprediction_cli.cpp)
+    target_link_libraries(testprediction_cli LibIME::Core)
+    target_compile_definitions(testprediction_cli PRIVATE
+        LIBIME_PREDICTION_BIN="$<TARGET_FILE:libime_prediction>"
+        LIBIME_SLM_BUILD_BINARY_BIN="$<TARGET_FILE:libime_slm_build_binary>")
+    add_dependencies(testprediction_cli libime_prediction libime_slm_build_binary)
+    add_test(NAME testprediction_cli
+             COMMAND testprediction_cli)
+endif()
+
 add_executable(triebench triebench.cpp)
 target_link_libraries(triebench LibIME::Core)
 
