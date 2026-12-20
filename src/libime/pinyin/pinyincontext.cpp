@@ -118,7 +118,7 @@ CandidateDedupByPinyin candidateDedupByPinyin(const SentenceResult &candidate) {
 
 struct CandidateDedupBySelectRange {
     std::string text_;
-    std::string end_;
+    size_t end_ = 0;
 
     bool operator==(const CandidateDedupBySelectRange &other) const {
         return text_ == other.text_ && end_ == other.end_;
@@ -128,7 +128,7 @@ struct CandidateDedupBySelectRange {
 struct CandidateDedupBySelectRangeHash {
     size_t operator()(const CandidateDedupBySelectRange &key) const {
         size_t seed = std::hash<std::string>()(key.text_);
-        boost::hash_combine(seed, std::hash<std::string>()(key.end_));
+        boost::hash_combine(seed, std::hash<size_t>()(key.end_));
         return seed;
     }
 };
@@ -136,7 +136,7 @@ struct CandidateDedupBySelectRangeHash {
 CandidateDedupBySelectRange
 candidateDedupBySelectRange(const SentenceResult &candidate) {
     return {.text_ = candidate.toString(),
-            .end_ = std::to_string(candidateSelectTo(candidate))};
+            .end_ = candidateSelectTo(candidate)};
 }
 
 bool hasCorrection(const SentenceResult &candidate) {
@@ -272,6 +272,7 @@ public:
         std::unordered_set<CandidateDedupBySelectRange,
                            CandidateDedupBySelectRangeHash>
             duplicateByRange;
+        duplicateByRange.reserve(candidatesToCursor_.size());
         std::erase_if(
             candidatesToCursor_,
             [&duplicateByRange](const SentenceResult &candidate) {
@@ -467,6 +468,16 @@ void PinyinContext::setKeyCosts(PinyinMatchState::KeyCosts costs) {
     d->matchState_.setKeyCosts(std::move(costs));
 }
 
+void PinyinContext::setCacheSize(size_t maxEntries) {
+    FCITX_D();
+    d->matchState_.setCacheSize(maxEntries);
+}
+
+size_t PinyinContext::cacheSize() const {
+    FCITX_D();
+    return d->matchState_.cacheSize();
+}
+
 void PinyinContext::setMaxSentenceLength(int length) {
     FCITX_D();
     d->maxSentenceLength_ = length;
@@ -509,6 +520,18 @@ void PinyinContext::erase(size_t from, size_t to) {
     if (from == 0 && to >= size()) {
         FCITX_D();
         d->clearCandidates();
+        if (d->candidates_.capacity() > 256) {
+            d->candidates_.shrink_to_fit();
+        }
+        if (d->candidatesToCursor_.capacity() > 256) {
+            d->candidatesToCursor_.shrink_to_fit();
+        }
+        if (d->candidatesSet_.bucket_count() > 256) {
+            d->candidatesSet_ = std::unordered_set<std::string>();
+        }
+        if (d->candidatesToCursorSet_.bucket_count() > 256) {
+            d->candidatesToCursorSet_ = std::unordered_set<std::string>();
+        }
         d->selected_.clear();
         d->lattice_.clear();
         d->matchState_.clear();
@@ -727,10 +750,10 @@ void PinyinContext::update() {
             });
         auto &graph = d->segs_;
 
-        d->ime_->decoder()->decode(d->lattice_, d->segs_, d->ime_->nbest(),
-                                   state, d->ime_->maxDistance(),
-                                   d->ime_->minPath(), d->ime_->beamSize(),
-                                   d->ime_->frameSize(), &d->matchState_);
+        const bool decoded = d->ime_->decoder()->decode(
+            d->lattice_, d->segs_, d->ime_->nbest(), state,
+            d->ime_->maxDistance(), d->ime_->minPath(), d->ime_->beamSize(),
+            d->ime_->frameSize(), &d->matchState_);
 
         d->clearCandidates();
 
@@ -783,7 +806,7 @@ void PinyinContext::update() {
                         }
                         const bool isInitial =
                             seg.size() <= 2 &&
-                            PinyinEncoder::stringToInitial(std::string(seg)) !=
+                            PinyinEncoder::stringToInitialView(seg) !=
                                 PinyinInitial::Invalid;
                         bool hasBaseSyllable = false;
                         bool isExactComplete = false;
@@ -820,6 +843,16 @@ void PinyinContext::update() {
                             bestExactBare = std::min(bestExactBare, candBare);
                         }
                     }
+                }
+                if (!nonTypoFlags.test(PinyinFuzzyFlag::Letter) &&
+                    !graph.nodes(idx).empty() &&
+                    (graph.data()[idx] == 'i' || graph.data()[idx] == 'u' ||
+                     graph.data()[idx] == 'v')) {
+                    // zc fork: preserve legacy 1-step fallback distance on
+                    // reachable non-Letter i/u/v boundary nodes after L0a stops
+                    // materializing the invalid [idx, end) tail edge in SegmentGraph.
+                    bestAnyDist = std::min<size_t>(bestAnyDist, 1);
+                    bestAnyBare = 0;
                 }
                 if (bestExactDist != std::numeric_limits<size_t>::max()) {
                     exactDistToEnd[idx] = bestExactDist;
@@ -890,6 +923,11 @@ void PinyinContext::update() {
             }
 
             // This part is the phrase that's constructable from lattice.
+            // DecoderPrivate::forwardSearch sorts lattice_.nodes(&graphNode) in
+            // descending score() order, so once a non-bos node falls at or
+            // below (min, max - maxDistance) no later node in this bucket can
+            // pass the threshold.
+            const float maxDistance = d->ime_->maxDistance();
             for (const auto &graphNode : graph.nodes(i)) {
                 auto distance = useShuangpin()
                                     ? graph.distanceToEnd(graphNode)
@@ -899,9 +937,16 @@ void PinyinContext::update() {
                     static_cast<float>(bareToEnd[graphNode.index()]) *
                         bareInitialPenalty;
                 for (const auto &latticeNode : d->lattice_.nodes(&graphNode)) {
-                    if (latticeNode.from() != bos &&
-                        latticeNode.score() > min &&
-                        latticeNode.score() + d->ime_->maxDistance() > max &&
+                    if (latticeNode.from() == bos) {
+                        continue;
+                    }
+                    if (decoded &&
+                        (latticeNode.score() <= min ||
+                         latticeNode.score() + maxDistance <= max)) {
+                        break;
+                    }
+                    if (latticeNode.score() > min &&
+                        latticeNode.score() + maxDistance > max &&
                         !static_cast<const PinyinLatticeNode &>(latticeNode)
                              .anyCorrectionOnPath()) {
                         d->candidates_.push_back(
@@ -916,6 +961,7 @@ void PinyinContext::update() {
             size_t index = 0;
             size_t count = 0;
             const auto limit = d->ime_->wordCandidateLimit();
+            const size_t totalCandidates = d->candidates_.size();
             std::unordered_set<CandidateDedupByPinyin,
                                CandidateDedupByPinyinHash>
                 duplicateByPinyin;
@@ -924,16 +970,23 @@ void PinyinContext::update() {
                 duplicateByRange;
             auto &candidatesSet = d->candidatesSet_;
             candidatesSet.clear();
+            duplicateByPinyin.reserve(totalCandidates);
+            duplicateByRange.reserve(totalCandidates);
+            candidatesSet.reserve(totalCandidates);
             std::erase_if(
                 d->candidates_,
                 [&candidatesSet, &duplicateByPinyin, &duplicateByRange, &index,
                  &count, beginSize, limit](const SentenceResult &candidate) {
                     bool beforeBeginSize = index++ < beginSize;
-                    auto byPinyin = candidateDedupByPinyin(candidate);
+                    CandidateDedupByPinyin byPinyin{
+                        .text_ = candidate.toString(),
+                        .fullPinyin_ = sentenceEncodedFullPinyin(candidate)};
                     if (duplicateByPinyin.contains(byPinyin)) {
                         return true;
                     }
-                    auto byRange = candidateDedupBySelectRange(candidate);
+                    CandidateDedupBySelectRange byRange{
+                        .text_ = byPinyin.text_,
+                        .end_ = candidateSelectTo(candidate)};
                     if (duplicateByRange.contains(byRange) &&
                         hasCorrection(candidate)) {
                         return true;

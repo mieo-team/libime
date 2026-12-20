@@ -51,6 +51,14 @@ if (ENABLE_TOOLS)
     add_dependencies(testprediction_cli libime_prediction libime_slm_build_binary)
     add_test(NAME testprediction_cli
              COMMAND testprediction_cli)
+
+    add_executable(testpinyincacheparity testpinyincacheparity.cpp)
+    target_link_libraries(testpinyincacheparity LibIME::Core LibIME::Pinyin)
+    target_compile_definitions(testpinyincacheparity PRIVATE
+        LIBIME_SLM_BUILD_BINARY_BIN="$<TARGET_FILE:libime_slm_build_binary>")
+    add_dependencies(testpinyincacheparity libime_slm_build_binary)
+    add_test(NAME testpinyincacheparity
+             COMMAND testpinyincacheparity)
 endif()
 
 add_executable(triebench triebench.cpp)

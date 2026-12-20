@@ -5,6 +5,8 @@
  */
 
 #include "segmentgraph.h"
+#include <algorithm>
+#include <array>
 #include <cassert>
 #include <cstddef>
 #include <queue>
@@ -76,29 +78,77 @@ size_t SegmentGraph::check(const SegmentGraph &graph) const {
         if (!compared.insert(old).second) {
             continue;
         }
-        do {
-            assert(old->index() == now->index());
-            if (old->nextSize() != now->nextSize()) {
+        assert(old->index() == now->index());
+        const size_t deg = old->nextSize();
+        if (deg != now->nextSize()) {
+            return old->index();
+        }
+        if (deg == 0) {
+            continue;
+        }
+        // zc fork: preserve nexts().front() invariant relied upon by
+        // encodeOneUserPinyin (longest match first) and distanceToEnd.
+        if (old->nexts().front().index() != now->nexts().front().index()) {
+            return old->index();
+        }
+
+        bool orderedMatch = true;
+        for (auto t : boost::combine(old->nexts(), now->nexts())) {
+            const auto *nold = &boost::get<0>(t);
+            const auto *nnow = &boost::get<1>(t);
+            if (nold->index() != nnow->index() ||
+                segment(*old, *nold) != graph.segment(*now, *nnow)) {
+                orderedMatch = false;
+                break;
+            }
+        }
+
+        if (orderedMatch) {
+            for (auto t : boost::combine(old->nexts(), now->nexts())) {
+                q.emplace(&boost::get<0>(t), &boost::get<1>(t));
+            }
+            continue;
+        }
+
+        // zc fork: multi-pass fuzzy parsing can emit the identical outgoing
+        // edge set (with identical front()) in a different secondary order
+        // across adjacent keystrokes; compare index-sorted edge sets via a
+        // small stack buffer before declaring mismatch.
+        std::array<const SegmentGraphNode *, 16> oldStack{};
+        std::array<const SegmentGraphNode *, 16> nowStack{};
+        std::vector<const SegmentGraphNode *> oldHeap;
+        std::vector<const SegmentGraphNode *> nowHeap;
+        const SegmentGraphNode **oldPtr = oldStack.data();
+        const SegmentGraphNode **nowPtr = nowStack.data();
+        if (deg > oldStack.size()) {
+            oldHeap.resize(deg);
+            nowHeap.resize(deg);
+            oldPtr = oldHeap.data();
+            nowPtr = nowHeap.data();
+        }
+        size_t pos = 0;
+        for (const auto &n : old->nexts()) {
+            oldPtr[pos++] = &n;
+        }
+        pos = 0;
+        for (const auto &n : now->nexts()) {
+            nowPtr[pos++] = &n;
+        }
+        auto byIndex = [](const SegmentGraphNode *lhs,
+                          const SegmentGraphNode *rhs) {
+            return lhs->index() < rhs->index();
+        };
+        std::sort(oldPtr, oldPtr + deg, byIndex);
+        std::sort(nowPtr, nowPtr + deg, byIndex);
+        for (size_t k = 0; k < deg; ++k) {
+            if (oldPtr[k]->index() != nowPtr[k]->index() ||
+                segment(*old, *oldPtr[k]) != graph.segment(*now, *nowPtr[k])) {
                 return old->index();
             }
-
-            const SegmentGraphNode *nold;
-            const SegmentGraphNode *nnow;
-            for (auto t : boost::combine(old->nexts(), now->nexts())) {
-                nold = &boost::get<0>(t);
-                nnow = &boost::get<1>(t);
-                if (nold->index() != nnow->index() ||
-                    segment(*old, *nold) != graph.segment(*now, *nnow)) {
-                    return old->index();
-                }
-            }
-
-            for (auto t : boost::combine(old->nexts(), now->nexts())) {
-                nold = &boost::get<0>(t);
-                nnow = &boost::get<1>(t);
-                q.emplace(nold, nnow);
-            }
-        } while (0);
+        }
+        for (size_t k = 0; k < deg; ++k) {
+            q.emplace(oldPtr[k], nowPtr[k]);
+        }
     }
 
     return end().index() + 1;

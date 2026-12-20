@@ -314,6 +314,7 @@ public:
 
     static const std::string &initialToString(PinyinInitial initial);
     static PinyinInitial stringToInitial(const std::string &str);
+    static PinyinInitial stringToInitialView(std::string_view str);
     static bool isValidInitial(char c) {
         return c >= firstInitial && c <= lastInitial;
     }

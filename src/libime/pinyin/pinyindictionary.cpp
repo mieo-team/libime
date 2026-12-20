@@ -62,12 +62,23 @@ constexpr uint32_t pinyinBinaryFormatVersion = 0x2;
 struct PinyinSegmentGraphPathHasher {
     PinyinSegmentGraphPathHasher(const SegmentGraph &graph) : graph_(graph) {}
 
+    struct LookupKey {
+        const SegmentGraphPath &path;
+        bool partialFinalLast = false;
+        bool matchLongWord = false;
+    };
+
     // Generate a "|" separated raw pinyin string from given path, skip all
-    // separator.
-    std::string pathToPinyins(const SegmentGraphPath &path) const {
+    // separator. Appends '$' when partialFinalLast is true (and '+' when
+    // matchLongWordEnabled differs across apostrophe-separated paths) so
+    // end-of-input edges are cached without colliding with mid-input paths.
+    std::string pathToPinyins(const SegmentGraphPath &path,
+                              bool partialFinalLast = false,
+                              bool matchLongWord = false) const {
         std::string result;
         result.reserve(path.size() + path.back()->index() -
-                       path.front()->index() + 1);
+                       path.front()->index() + (partialFinalLast ? 2 : 1) +
+                       (matchLongWord ? 1 : 0));
         const auto &data = graph_.data();
         auto iter = path.begin();
         while (iter + 1 < path.end()) {
@@ -83,11 +94,18 @@ struct PinyinSegmentGraphPathHasher {
             }
             result.push_back('|');
         }
+        if (partialFinalLast) {
+            result.push_back('$');
+        }
+        if (matchLongWord) {
+            result.push_back('+');
+        }
         return result;
     }
 
     // Generate hash for path but avoid allocate the string.
-    size_t operator()(const SegmentGraphPath &path) const {
+    size_t operator()(const LookupKey &key) const {
+        const auto &path = key.path;
         if (path.size() <= 1) {
             return 0;
         }
@@ -109,13 +127,24 @@ struct PinyinSegmentGraphPathHasher {
             }
             boost::hash_combine(seed, hasher('|'));
         }
+        if (key.partialFinalLast) {
+            boost::hash_combine(seed, hasher('$'));
+        }
+        if (key.matchLongWord) {
+            boost::hash_combine(seed, hasher('+'));
+        }
         return seed;
     }
 
+    size_t operator()(const SegmentGraphPath &path) const {
+        return (*this)(LookupKey{path, false, false});
+    }
+
     // Check equality of pinyin string and the path. The string s should be
-    // equal to pathToPinyins(path), but this function just try to avoid
-    // allocate a string for comparison.
-    bool operator()(const SegmentGraphPath &path, const std::string &s) const {
+    // equal to pathToPinyins(path, partialFinalLast, matchLongWord), but this
+    // function just try to avoid allocate a string for comparison.
+    bool operator()(const LookupKey &key, const std::string &s) const {
+        const auto &path = key.path;
         if (path.size() <= 1) {
             return false;
         }
@@ -145,7 +174,29 @@ struct PinyinSegmentGraphPathHasher {
             }
             is++;
         }
-        return iter + 1 == path.end() && is == s.end();
+        while (iter + 1 < path.end() && data[(*iter)->index()] == '\'') {
+            iter++;
+        }
+        if (iter + 1 != path.end()) {
+            return false;
+        }
+        if (key.partialFinalLast) {
+            if (is == s.end() || *is != '$') {
+                return false;
+            }
+            is++;
+        }
+        if (key.matchLongWord) {
+            if (is == s.end() || *is != '+') {
+                return false;
+            }
+            is++;
+        }
+        return is == s.end();
+    }
+
+    bool operator()(const SegmentGraphPath &path, const std::string &s) const {
+        return (*this)(LookupKey{path, false, false}, s);
     }
 
 private:
@@ -349,7 +400,8 @@ public:
           correctionProfile_(matchState->correctionProfile()),
           partialLongWordLimit_(matchState->partialLongWordLimit()),
           keyCosts_(&matchState->keyCosts()),
-          keyCostOffset_(matchState->keyCostOffset()) {}
+          keyCostOffset_(matchState->keyCostOffset()),
+          cacheSize_(matchState->cacheSize()) {}
 
     explicit PinyinMatchContext(
         const SegmentGraph &graph, const GraphMatchCallback &callback,
@@ -374,6 +426,7 @@ public:
     size_t partialLongWordLimit_ = 0;
     const PinyinMatchState::KeyCosts *keyCosts_ = nullptr;
     size_t keyCostOffset_ = 0;
+    size_t cacheSize_ = PinyinMatchStatePrivate::DefaultCacheSize;
 };
 
 namespace {
@@ -526,6 +579,9 @@ void PinyinDictionaryPrivate::addEmptyMatch(
                 continue;
             }
             const auto &trie = *q->trie(i);
+            if (trie.empty()) {
+                continue;
+            }
             currentMatches.emplace_back(&trie, 0, vec, flags_[i]);
             currentMatches.back().triePositions().push_back({0, 0, false, 0});
         }
@@ -653,6 +709,7 @@ PinyinTriePositions traverseAlongPathOneStepBySyllables(
 template <typename T>
 void matchWordsOnTrie(const PinyinTrie *userDict, const MatchedPinyinPath &path,
                       bool matchLongWord, const T &callback) {
+    std::string suffix;
     for (const auto &pr : path.triePositions()) {
         uint64_t pos = pr.pos_;
         const size_t fuzzies = pr.fuzzies_;
@@ -665,16 +722,14 @@ void matchWordsOnTrie(const PinyinTrie *userDict, const MatchedPinyinPath &path,
         const uint64_t keyCorrectionMask = pr.keyCorrectionMask_;
         if (matchLongWord) {
             path.trie()->foreach(
-                [userDict, &path, &callback, extraCost, isCorrection,
+                [userDict, &path, &callback, &suffix, extraCost, isCorrection,
                  keyCorrectionMask](PinyinTrie::value_type value, size_t len,
                                     uint64_t pos) {
-                    std::string s;
-                    s.reserve(len + (path.size() * 2));
-                    path.trie()->suffix(s, len + (path.size() * 2), pos);
+                    path.trie()->suffix(suffix, len + (path.size() * 2), pos);
                     if (size_t separator =
-                            s.find(pinyinHanziSep, path.size() * 2);
+                            suffix.find(pinyinHanziSep, path.size() * 2);
                         separator != std::string::npos) {
-                        std::string_view view(s);
+                        std::string_view view(suffix);
                         auto encodedPinyin = view.substr(0, separator);
                         auto hanzi = view.substr(separator + 1);
                         const size_t lengthDiff =
@@ -701,12 +756,12 @@ void matchWordsOnTrie(const PinyinTrie *userDict, const MatchedPinyinPath &path,
             }
 
             path.trie()->foreach(
-                [&path, &callback, extraCost, isCorrection, keyCorrectionMask](
-                    PinyinTrie::value_type value, size_t len, uint64_t pos) {
-                    std::string s;
-                    s.reserve(len + (path.size() * 2) + 1);
-                    path.trie()->suffix(s, len + (path.size() * 2) + 1, pos);
-                    std::string_view view(s);
+                [&path, &callback, &suffix, extraCost, isCorrection,
+                 keyCorrectionMask](PinyinTrie::value_type value, size_t len,
+                                    uint64_t pos) {
+                    path.trie()->suffix(suffix, len + (path.size() * 2) + 1,
+                                        pos);
+                    std::string_view view(suffix);
                     auto encodedPinyin = view.substr(0, path.size() * 2);
                     auto hanzi = view.substr((path.size() * 2) + 1);
                     callback(encodedPinyin, hanzi, value + extraCost,
@@ -743,32 +798,62 @@ bool PinyinDictionaryPrivate::matchWordsForOnePath(
 
     // Higher-priority dictionaries that shadow this one (M2).
     std::vector<const PinyinTrie *> shadowing;
+    bool inOrder = false;
     for (size_t idx : overrideOrder_) {
-        if (q->trie(idx) == path.trie()) {
+        if (idx >= q->dictSize()) {
+            continue;
+        }
+        const auto *trie = q->trie(idx);
+        if (trie == path.trie()) {
+            inOrder = true;
             break;
         }
-        if (idx < flags_.size() && !flags_[idx].test(PinyinDictFlag::Disabled)) {
-            shadowing.push_back(q->trie(idx));
+        if (idx < flags_.size() && !flags_[idx].test(PinyinDictFlag::Disabled) &&
+            !trie->empty()) {
+            shadowing.push_back(trie);
         }
     }
-    if (shadowing.size() == overrideOrder_.size()) {
+    if (!inOrder) {
         shadowing.clear(); // this dictionary is not in the order: no override
     }
-    std::string key;
-    auto foundOneWord = [&path, &prevNode, &matched, &context, &shadowing, &key](
-                            std::string_view encodedPinyin, WordNode &word,
-                            float cost, bool isCorrection,
-                            uint64_t keyCorrectionMask) {
-        if (!shadowing.empty()) {
-            key.assign(encodedPinyin);
-            key.push_back(pinyinHanziSep);
-            key.append(word.word());
+    bool hasLastShadowPinyin = false;
+    std::string shadowPrefix;
+    std::vector<std::pair<const PinyinTrie *, uint64_t>> activeShadowPos;
+    auto isShadowed = [&shadowing, &hasLastShadowPinyin, &shadowPrefix,
+                       &activeShadowPos](std::string_view encodedPinyin,
+                                         std::string_view hanzi) -> bool {
+        if (shadowing.empty()) {
+            return false;
+        }
+        if (!hasLastShadowPinyin ||
+            shadowPrefix.size() != encodedPinyin.size() + 1 ||
+            std::string_view(shadowPrefix).substr(0, encodedPinyin.size()) !=
+                encodedPinyin) {
+            hasLastShadowPinyin = true;
+            shadowPrefix.assign(encodedPinyin);
+            shadowPrefix.push_back(pinyinHanziSep);
+            activeShadowPos.clear();
             for (const auto *trie : shadowing) {
-                if (PinyinTrie::isValidRaw(trie->exactMatchSearchRaw(key.data(), key.size()))) {
-                    return;
+                uint64_t pos = 0;
+                if (!PinyinTrie::isNoPathRaw(trie->traverseRaw(
+                        shadowPrefix.data(), shadowPrefix.size(), pos))) {
+                    activeShadowPos.emplace_back(trie, pos);
                 }
             }
         }
+        for (const auto &[trie, prefixPos] : activeShadowPos) {
+            uint64_t pos = prefixPos;
+            if (PinyinTrie::isValidRaw(
+                    trie->traverseRaw(hanzi.data(), hanzi.size(), pos))) {
+                return true;
+            }
+        }
+        return false;
+    };
+    auto foundOneWord = [&path, &prevNode, &matched, &context](
+                            std::string_view encodedPinyin, WordNode &word,
+                            float cost, bool isCorrection,
+                            uint64_t keyCorrectionMask) {
         if (keyCorrectionMask != 0 && context.keyCosts_ && !context.keyCosts_->empty()) {
             cost += keyCostAdjustment(context.graph_, path.path_, encodedPinyin,
                                       keyCorrectionMask, *context.keyCosts_,
@@ -784,23 +869,31 @@ bool PinyinDictionaryPrivate::matchWordsForOnePath(
         }
     };
 
-    if (context.matchCacheMap_ && !isPartialFinalLast(context, *path.path_.back())) {
-        auto &matchCache = (*context.matchCacheMap_)[path.trie()];
-        auto *result =
-            matchCache.find(path.path_, context.hasher_, context.hasher_);
+    if (context.matchCacheMap_) {
+        const bool partialFinalLast =
+            isPartialFinalLast(context, *path.path_.back());
+        auto &matchCache =
+            context.matchCacheMap_->try_emplace(path.trie(), context.cacheSize_)
+                .first->second;
+        const PinyinSegmentGraphPathHasher::LookupKey key{
+            path.path_, partialFinalLast, matchLongWordEnabled};
+        auto *result = matchCache.find(key, context.hasher_, context.hasher_);
         if (!result) {
-            result =
-                matchCache.insert(context.hasher_.pathToPinyins(path.path_));
+            result = matchCache.insert(context.hasher_.pathToPinyins(
+                path.path_, partialFinalLast, matchLongWordEnabled));
             result->clear();
 
             auto &items = *result;
             matchWordsOnTrie(
                 q->trie(PinyinDictionary::UserDict), path, matchLongWordEnabled,
-                [&items](std::string_view encodedPinyin, std::string_view hanzi,
-                         float cost, bool isCorrection,
-                         uint64_t keyCorrectionMask) {
-                    items.emplace_back(hanzi, cost, encodedPinyin,
-                                       isCorrection, keyCorrectionMask);
+                [&items, &isShadowed](std::string_view encodedPinyin,
+                                      std::string_view hanzi, float cost,
+                                      bool isCorrection,
+                                      uint64_t keyCorrectionMask) {
+                    if (!isShadowed(encodedPinyin, hanzi)) {
+                        items.emplace_back(hanzi, cost, encodedPinyin,
+                                           isCorrection, keyCorrectionMask);
+                    }
                 });
         }
         for (auto &item : *result) {
@@ -814,9 +907,13 @@ bool PinyinDictionaryPrivate::matchWordsForOnePath(
     } else {
         matchWordsOnTrie(
             q->trie(PinyinDictionary::UserDict), path, matchLongWord,
-            [&foundOneWord](std::string_view encodedPinyin,
-                            std::string_view hanzi, float cost,
-                            bool isCorrection, uint64_t keyCorrectionMask) {
+            [&foundOneWord, &isShadowed](std::string_view encodedPinyin,
+                                         std::string_view hanzi, float cost,
+                                         bool isCorrection,
+                                         uint64_t keyCorrectionMask) {
+                if (isShadowed(encodedPinyin, hanzi)) {
+                    return;
+                }
                 WordNode word(hanzi, InvalidWordIndex);
                 foundOneWord(encodedPinyin, word, cost, isCorrection,
                              keyCorrectionMask);
@@ -872,10 +969,8 @@ void PinyinDictionaryPrivate::findMatchesBetween(
     // zc fork: on full pinyin and nine-key, a syllable before the end of the input that is
     // only the start of a final (64426 read as min'gan, 敏感 over 你好) costs as much as a
     // syllable typed as its initial; the last one is still being typed and keeps the shared fuzzy.
-    // Whether a segment is last is not in the cache keys (pinyin strings only), so the
-    // last segment neither reads nor fills them when PartialFinal is on. The end node is discarded
-    // on every keystroke (SegmentGraph::merge), so a segment that stops being last is
-    // matched again.
+    // LookupKey appends '$' when partialFinalLast is true so end-of-input paths use
+    // nodeCacheMap_ and matchCacheMap_ without colliding with mid-input paths.
     const bool partialFinalLast = isPartialFinalLast(context, currentNode);
     const size_t partialFinal =
         hasInnerPartialFinal(context) && !partialFinalLast
@@ -891,16 +986,22 @@ void PinyinDictionaryPrivate::findMatchesBetween(
         segmentPath.push_back(&currentNode);
 
         // A map from trie (dict) to a lru cache.
-        if (context.nodeCacheMap_ && !partialFinalLast) {
-            auto &nodeCache = (*context.nodeCacheMap_)[path.trie()];
-            auto *p =
-                nodeCache.find(segmentPath, context.hasher_, context.hasher_);
+        if (context.nodeCacheMap_) {
+            auto &nodeCache =
+                context.nodeCacheMap_
+                    ->try_emplace(path.trie(), context.cacheSize_)
+                    .first->second;
+            const PinyinSegmentGraphPathHasher::LookupKey key{
+                segmentPath, partialFinalLast};
+            auto *p = nodeCache.find(key, context.hasher_, context.hasher_);
             std::shared_ptr<MatchedPinyinTrieNodes> result;
             if (!p) {
                 result = std::make_shared<MatchedPinyinTrieNodes>(
                     path.trie(), path.size() + 1);
-                nodeCache.insert(context.hasher_.pathToPinyins(segmentPath),
-                                 result);
+                nodeCache.insert(
+                    context.hasher_.pathToPinyins(segmentPath,
+                                                  partialFinalLast),
+                    result);
                 result->triePositions_ = traverseAlongPathOneStepBySyllables(
                     path, syls, partialFinal, fullPinyin,
                     singleLetterFullPinyin);
@@ -974,6 +1075,20 @@ void PinyinDictionary::matchPrefixImpl(
     void *helper) const {
     FCITX_D();
 
+    if (helper) {
+        auto *matchState = static_cast<PinyinMatchState *>(helper);
+        for (size_t i = 0; i < dictSize(); ++i) {
+            if (i < d->flags_.size() &&
+                d->flags_[i].test(PinyinDictFlag::Disabled)) {
+                continue;
+            }
+            const auto *t = this->trie(i);
+            if (!t->empty()) {
+                matchState->ensureCachesForTrie(t);
+            }
+        }
+    }
+
     NodeToMatchedPinyinPathsMap localMatchedPaths;
     PinyinMatchContext context =
         helper ? PinyinMatchContext{graph, callback, ignore,
@@ -1031,6 +1146,9 @@ void PinyinDictionary::matchWords(const char *data, size_t size,
             continue;
         }
         const auto &trie = *this->trie(i);
+        if (trie.empty()) {
+            continue;
+        }
         nodes.emplace_back(&trie, 0);
     }
     for (size_t i = 0; i <= size && !nodes.empty(); i++) {
@@ -1071,6 +1189,9 @@ void PinyinDictionary::matchWordsPrefix(const char *data, size_t size,
             continue;
         }
         const auto &trie = *this->trie(i);
+        if (trie.empty()) {
+            continue;
+        }
         nodes.emplace_back(&trie, 0);
     }
     for (size_t i = 0; i < size && !nodes.empty(); i++) {
@@ -1225,7 +1346,10 @@ bool PinyinDictionary::removeWord(size_t idx, std::string_view fullPinyin,
 
 void PinyinDictionary::setOverrideOrder(std::vector<size_t> order) {
     FCITX_D();
-    d->overrideOrder_ = std::move(order);
+    if (d->overrideOrder_ != order) {
+        d->overrideOrder_ = std::move(order);
+        emit<dictionaryChanged>(SystemDict);
+    }
 }
 
 void PinyinDictionary::setFlags(size_t idx, PinyinDictFlags flags) {
@@ -1234,6 +1358,9 @@ void PinyinDictionary::setFlags(size_t idx, PinyinDictFlags flags) {
         return;
     }
     d->flags_.resize(dictSize());
-    d->flags_[idx] = flags;
+    if (d->flags_[idx] != flags) {
+        d->flags_[idx] = flags;
+        emit<TrieDictionary::dictionaryChanged>(idx);
+    }
 }
 } // namespace libime

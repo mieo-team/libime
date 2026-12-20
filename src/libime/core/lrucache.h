@@ -26,7 +26,7 @@ public:
         boost::unordered_map<K, std::pair<V, typename std::list<K>::iterator>,
                              H>;
 
-    LRUCache(size_t sz = 80) : sz_(sz) {}
+    LRUCache(size_t sz = 80) : sz_(sz > 0 ? sz : 1) {}
 
     size_t size() const { return dict_.size(); }
 
@@ -42,7 +42,7 @@ public:
     value_type *insert(const key_type &key, Args &&...args) {
         auto iter = dict_.find(key);
         if (iter == dict_.end()) {
-            if (size() >= sz_) {
+            while (size() >= sz_) {
                 evict();
             }
 
@@ -81,6 +81,13 @@ public:
     void clear() {
         dict_.clear();
         order_.clear();
+    }
+
+    void setCapacity(size_t sz) {
+        sz_ = sz > 0 ? sz : 1;
+        while (size() > sz_) {
+            evict();
+        }
     }
 
 private:

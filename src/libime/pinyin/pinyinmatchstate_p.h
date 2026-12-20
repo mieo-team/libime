@@ -127,6 +127,8 @@ using PinyinMatchResultCache = std::unordered_map<
 
 class PinyinMatchStatePrivate {
 public:
+    static constexpr size_t DefaultCacheSize = 80;
+
     PinyinMatchStatePrivate(PinyinContext *context) : context_(context) {}
 
     PinyinContext *context_;
@@ -135,6 +137,7 @@ public:
     PinyinMatchResultCache matchCacheMap_;
     PinyinMatchState::KeyCosts keyCosts_;
     size_t keyCostOffset_ = 0;
+    size_t cacheSize_ = DefaultCacheSize;
 };
 } // namespace libime
 

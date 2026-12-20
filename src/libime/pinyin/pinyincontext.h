@@ -44,6 +44,9 @@ public:
     // Per-keystroke correction costs, one entry per input byte (see PinyinMatchState).
     void setKeyCosts(PinyinMatchState::KeyCosts costs);
 
+    void setCacheSize(size_t maxEntries);
+    size_t cacheSize() const;
+
     const std::vector<SentenceResult> &candidates() const;
 
     /**
