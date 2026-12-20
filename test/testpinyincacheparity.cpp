@@ -8,8 +8,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -21,6 +23,7 @@
 #include <vector>
 #include <fcitx-utils/log.h>
 #include "libime/core/decoder.h"
+#include "libime/core/historybigram.h"
 #include "libime/core/languagemodel.h"
 #include "libime/core/lattice.h"
 #include "libime/core/lrucache.h"
@@ -769,6 +772,394 @@ int main() {
         FCITX_ASSERT(largeCtx.empty());
         FCITX_ASSERT(largeCtx.candidates().capacity() <= 256);
         FCITX_ASSERT(largeCtx.candidateSet().bucket_count() <= 256);
+    }
+
+    // 7. P2-1: Exhaustive 256x256 initialFinalToPinyinStringView byte-for-byte
+    //    equivalence (including Zero initial, N/L + V/VE -> "ü"/"üe", letters,
+    //    and out-of-range enum casts).
+    {
+        using libime::PinyinEncoder;
+        using libime::PinyinFinal;
+        using libime::PinyinInitial;
+        auto refBuild = [](PinyinInitial initial,
+                           PinyinFinal final) -> std::string {
+            std::string result = PinyinEncoder::initialToString(initial);
+            std::string finalString;
+            switch (final) {
+            case PinyinFinal::VE:
+            case PinyinFinal::V:
+                if (initial == PinyinInitial::N ||
+                    initial == PinyinInitial::L) {
+                    finalString = (final == PinyinFinal::VE) ? "üe" : "ü";
+                    break;
+                }
+                // FALLTHROUGH
+            default:
+                finalString = PinyinEncoder::finalToString(final);
+                break;
+            }
+            result.append(finalString);
+            return result;
+        };
+        for (int ic = 0; ic < 256; ++ic) {
+            for (int fc = 0; fc < 256; ++fc) {
+                const auto ini =
+                    static_cast<PinyinInitial>(static_cast<char>(ic));
+                const auto fin =
+                    static_cast<PinyinFinal>(static_cast<char>(fc));
+                const std::string expected = refBuild(ini, fin);
+                const std::string_view gotView =
+                    PinyinEncoder::initialFinalToPinyinStringView(ini, fin);
+                const std::string gotStr =
+                    PinyinEncoder::initialFinalToPinyinString(ini, fin);
+                FCITX_ASSERT(gotView == expected);
+                FCITX_ASSERT(gotStr == expected);
+            }
+        }
+        FCITX_ASSERT(PinyinEncoder::initialFinalToPinyinStringView(
+                         PinyinInitial::N, PinyinFinal::V) == "nü");
+        FCITX_ASSERT(PinyinEncoder::initialFinalToPinyinStringView(
+                         PinyinInitial::L, PinyinFinal::V) == "lü");
+        FCITX_ASSERT(PinyinEncoder::initialFinalToPinyinStringView(
+                         PinyinInitial::N, PinyinFinal::VE) == "nüe");
+        FCITX_ASSERT(PinyinEncoder::initialFinalToPinyinStringView(
+                         PinyinInitial::L, PinyinFinal::VE) == "lüe");
+        FCITX_ASSERT(PinyinEncoder::initialFinalToPinyinStringView(
+                         PinyinInitial::Zero, PinyinFinal::AN) == "an");
+    }
+
+    // 8. P0-1: HistoryBigram O(1) empty fast-path, bf == 0 unigramFreq(prev)
+    //    skip, lazy ValidationCodeExtractor (with & without wordCodeSeparator),
+    //    and forget/clear transitions.
+    {
+        libime::HistoryBigram hist;
+        size_t extractorCalls = 0;
+        auto countingExtractor =
+            [&extractorCalls](const libime::WordNode *node) -> std::string {
+            ++extractorCalls;
+            if (!node) {
+                return "";
+            }
+            if (node->word() == "你好") {
+                return "nh_code";
+            }
+            if (node->word() == "世界") {
+                return "sj_code";
+            }
+            return "other_code";
+        };
+        libime::WordNode prevNode("你好", 1);
+        libime::WordNode curNode("世界", 2);
+        libime::WordNode missNode("未见词", 3);
+
+        // 8a. Empty HistoryBigram: O(1) return == unknownPenalty(), 0 extractor calls.
+        const float emptyScore =
+            hist.scoreWithCode(&prevNode, &curNode, countingExtractor);
+        FCITX_ASSERT(std::bit_cast<uint32_t>(emptyScore) ==
+                     std::bit_cast<uint32_t>(hist.unknownPenalty()));
+        FCITX_ASSERT(extractorCalls == 0);
+
+        // 8b. Uncoded entries (no wordCodeSeparator '\x02' in trie):
+        //     must match scoreWithCode(WordWithCodeView) bit-for-bit AND still
+        //     invoke countingExtractor 0 times!
+        hist.add(std::vector<std::string>{"你好", "世界"});
+        const float uncodedHitNode =
+            hist.scoreWithCode(&prevNode, &curNode, countingExtractor);
+        const float uncodedHitView =
+            hist.scoreWithCode({"你好", "nh_code"}, {"世界", "sj_code"});
+        FCITX_ASSERT(std::bit_cast<uint32_t>(uncodedHitNode) ==
+                     std::bit_cast<uint32_t>(uncodedHitView));
+        FCITX_ASSERT(extractorCalls == 0);
+
+        // bf == 0 case ("未见词" -> "世界"): skips unigramFreq(prev), still bit-exact.
+        const float uncodedBfZeroNode =
+            hist.scoreWithCode(&missNode, &curNode, countingExtractor);
+        const float uncodedBfZeroView =
+            hist.scoreWithCode({"未见词", "other_code"}, {"世界", "sj_code"});
+        FCITX_ASSERT(std::bit_cast<uint32_t>(uncodedBfZeroNode) ==
+                     std::bit_cast<uint32_t>(uncodedBfZeroView));
+        FCITX_ASSERT(extractorCalls == 0);
+
+        // 8c. Coded entries (with wordCodeSeparator '\x02'):
+        //     miss words must still invoke extractor 0 times; hit words invoke
+        //     extractor at most once per distinct node across all 3 pools!
+        hist.clear();
+        FCITX_ASSERT(std::bit_cast<uint32_t>(hist.scoreWithCode(
+                         &prevNode, &curNode, countingExtractor)) ==
+                     std::bit_cast<uint32_t>(hist.unknownPenalty()));
+        FCITX_ASSERT(extractorCalls == 0);
+
+        hist.addWithCode({{"你好", "nh_code"}, {"世界", "sj_code"}});
+        (void)hist.scoreWithCode(&missNode, &missNode, countingExtractor);
+        FCITX_ASSERT(extractorCalls == 0);
+
+        const float codedHitNode =
+            hist.scoreWithCode(&prevNode, &curNode, countingExtractor);
+        const float codedHitView =
+            hist.scoreWithCode({"你好", "nh_code"}, {"世界", "sj_code"});
+        FCITX_ASSERT(std::bit_cast<uint32_t>(codedHitNode) ==
+                     std::bit_cast<uint32_t>(codedHitView));
+        FCITX_ASSERT(extractorCalls == 2);
+
+        // useOnlyUnigram mode & forget + clear parity.
+        hist.setUseOnlyUnigram(true);
+        extractorCalls = 0;
+        const float uniOnlyNode =
+            hist.scoreWithCode(&prevNode, &curNode, countingExtractor);
+        const float uniOnlyView =
+            hist.scoreWithCode({"你好", "nh_code"}, {"世界", "sj_code"});
+        FCITX_ASSERT(std::bit_cast<uint32_t>(uniOnlyNode) ==
+                     std::bit_cast<uint32_t>(uniOnlyView));
+        FCITX_ASSERT(extractorCalls == 1); // only curCode needed!
+
+        hist.setUseOnlyUnigram(false);
+        hist.forget("你好");
+        FCITX_ASSERT(std::bit_cast<uint32_t>(hist.scoreWithCode(
+                         &prevNode, &curNode, countingExtractor)) ==
+                     std::bit_cast<uint32_t>(hist.unknownPenalty()));
+        hist.clear();
+        extractorCalls = 0;
+        FCITX_ASSERT(std::bit_cast<uint32_t>(hist.scoreWithCode(
+                         &prevNode, &curNode, countingExtractor)) ==
+                     std::bit_cast<uint32_t>(hist.unknownPenalty()));
+        FCITX_ASSERT(extractorCalls == 0);
+    }
+
+    // 9. P0-1: UserLanguageModel::score -1e-3F 0-ULP equivalence & <unk>
+    //    empty-history upward blending preservation.
+    {
+        auto refBlend = [](float lmScore, float userScore, float weight) {
+            const float log10Val = std::log(10);
+            const float wa = std::log10(1 - weight);
+            const float wb = std::log10(weight);
+            auto log1p10 = [log10Val](float x) -> float {
+                return x < -20.0F ? 0.0F
+                                  : static_cast<float>(
+                                        std::log1p(std::pow(10, x)) / log10Val);
+            };
+            const float a = lmScore + wa;
+            const float b = userScore + wb;
+            const float s =
+                a > b ? (a + log1p10(b - a)) : (b + log1p10(a - b));
+            return std::max(lmScore, s);
+        };
+
+        auto *ulm = ime.model();
+        ulm->history().clear();
+        const float w = ulm->historyWeight();
+        FCITX_ASSERT(w > 0.0F && w < 1.0F);
+
+        // 9a. In-vocab word ("你好") with empty history: userScore (~ -7.78) <= score - 1e-3F,
+        //     must equal refBlend to 0 ULP.
+        libime::WordNode knownWord("你好", ulm->index("你好"));
+        FCITX_ASSERT(knownWord.idx() != ulm->unknown());
+        libime::State outKnown, outKnownBase;
+        const float gotKnown = ulm->score(ulm->beginState(), knownWord, outKnown);
+        const float baseLmKnown = ulm->libime::LanguageModel::score(
+            ulm->beginState(), knownWord, outKnownBase);
+        const float expKnown =
+            refBlend(baseLmKnown, ulm->history().unknownPenalty(), w);
+        FCITX_ASSERT(std::bit_cast<uint32_t>(gotKnown) ==
+                     std::bit_cast<uint32_t>(expKnown));
+
+        // 9b. <unk> OOV word ("罕见未登录词") when base LM score is below HistoryBigram
+        //     unknownPenalty() (as in production zh_CN.lm: -14.6F < -7.78F) ->
+        //     empty HistoryBigram MUST still blend upward to 0 ULP!
+        const float savedPenalty = ulm->history().unknownPenalty();
+        libime::WordNode unkWord("罕见未登录词", ulm->index("罕见未登录词"));
+        FCITX_ASSERT(unkWord.idx() == ulm->unknown());
+        libime::State outUnk, outUnkBase;
+        const float baseLmUnk = ulm->libime::LanguageModel::score(
+            ulm->nullState(), unkWord, outUnkBase);
+        ulm->history().setUnknownPenalty(baseLmUnk + 5.0F);
+        const float gotUnk = ulm->score(ulm->nullState(), unkWord, outUnk);
+        const float expUnk =
+            refBlend(baseLmUnk, ulm->history().unknownPenalty(), w);
+        FCITX_ASSERT(gotUnk > baseLmUnk);
+        FCITX_ASSERT(std::bit_cast<uint32_t>(gotUnk) ==
+                     std::bit_cast<uint32_t>(expUnk));
+
+        // 9c. Equal / near-equal boundary (|userScore - score| < 1e-3F) by setting
+        //     history unknownPenalty() == baseLmKnown: must take full sum_log_prob
+        //     branch and match refBlend to 0 ULP!
+        ulm->history().setUnknownPenalty(baseLmKnown);
+        const float gotTie = ulm->score(ulm->beginState(), knownWord, outKnown);
+        const float expTie = refBlend(baseLmKnown, baseLmKnown, w);
+        FCITX_ASSERT(std::bit_cast<uint32_t>(gotTie) ==
+                     std::bit_cast<uint32_t>(expTie));
+
+        // weight == 0.0F fast return
+        ulm->setHistoryWeight(0.0F);
+        const float gotZeroW =
+            ulm->score(ulm->beginState(), knownWord, outKnown);
+        FCITX_ASSERT(std::bit_cast<uint32_t>(gotZeroW) ==
+                     std::bit_cast<uint32_t>(baseLmKnown));
+        ulm->setHistoryWeight(w);
+        ulm->history().setUnknownPenalty(savedPenalty);
+    }
+
+    // 10. P0-2: Decoder::decodeExtraNBest & PinyinContext::decodeExtraNBest
+    //     read-only invariance + exact equivalence with fresh nbest=12 decode +
+    //     guardrails (empty / selected / shuangpin / <= sentenceSize() / keyCosts).
+    {
+        ime.setNBest(2);
+        libime::PinyinContext mainCtx(&ime);
+        FCITX_ASSERT(mainCtx.decodeExtraNBest(8).empty()); // empty guard
+
+        mainCtx.type("nihaoshijie");
+        const auto beforeSnap = snapshotCandidates(mainCtx);
+        FCITX_ASSERT(mainCtx.decodeExtraNBest(0).empty()); // nbest==0 guard
+
+        // nbest <= lattice_.sentenceSize() fast copy
+        const auto smallExtra = mainCtx.decodeExtraNBest(1);
+        FCITX_ASSERT(smallExtra.size() == 1);
+
+        // nbest = 12 read-only A* extraction vs fresh PinyinIME(nbest=12)
+        const auto extra12 = mainCtx.decodeExtraNBest(12);
+        FCITX_ASSERT(!extra12.empty());
+        std::vector<std::pair<std::string, float>> extra12Snap;
+        extra12Snap.reserve(extra12.size());
+        for (const auto &sr : extra12) {
+            extra12Snap.emplace_back(sr.toString(), sr.score());
+        }
+        // Main context candidates must be 100% unchanged after decodeExtraNBest!
+        assertSnapshotsIdentical(beforeSnap, snapshotCandidates(mainCtx));
+
+        // Selected guard -> returns {} (test while mainCtx is still populated)
+        mainCtx.select(0);
+        if (mainCtx.selected()) {
+            FCITX_ASSERT(mainCtx.decodeExtraNBest(8).empty());
+        }
+
+        ime.setNBest(12);
+        libime::PinyinContext auxCtx(&ime);
+        auxCtx.type("nihaoshijie");
+        const auto aux12 = auxCtx.decodeExtraNBest(12);
+        std::vector<std::pair<std::string, float>> aux12Snap;
+        aux12Snap.reserve(aux12.size());
+        for (const auto &sr : aux12) {
+            aux12Snap.emplace_back(sr.toString(), sr.score());
+        }
+        ime.setNBest(2);
+        FCITX_ASSERT(extra12Snap.size() == aux12Snap.size());
+        for (size_t i = 0; i < extra12Snap.size(); ++i) {
+            FCITX_ASSERT(extra12Snap[i].first == aux12Snap[i].first);
+            FCITX_ASSERT(std::fabs(extra12Snap[i].second -
+                                   aux12Snap[i].second) <= 1e-5F);
+        }
+
+        // Shuangpin guard -> returns {}
+        libime::PinyinContext spCtx(&ime);
+        spCtx.setUseShuangpin(true);
+        spCtx.type("9439");
+        FCITX_ASSERT(spCtx.decodeExtraNBest(8).empty());
+    }
+
+    // 11. P0-3 & P1-1 & P2-1: Lazy candidateSet()/candidatesToCursorSet(),
+    //     cross-sentence LRU retention + optionChanged on EMPTY context
+    //     (reproducing the #355/#357 fuzzy toggle trap), setUseShuangpin,
+    //     addWord(UserDict), and adjacent-homophone keyCostAdjustment parity.
+    {
+        // 11a. optionChanged while context is EMPTY must clear cross-sentence LRU!
+        const auto savedFlags = ime.fuzzyFlags();
+        ime.setFuzzyFlags({libime::PinyinFuzzyFlag::Inner,
+                           libime::PinyinFuzzyFlag::PartialFinal,
+                           libime::PinyinFuzzyFlag::VE_UE});
+        libime::PinyinContext lruCtx(&ime);
+        lruCtx.setCacheSize(512);
+        lruCtx.type("nihao");
+        // Verify lazy candidateSet() & candidatesToCursorSet() when cursor is at end.
+        FCITX_ASSERT(!lruCtx.candidateSet().empty());
+        FCITX_ASSERT(lruCtx.candidatesToCursorSet() == lruCtx.candidateSet());
+
+        // Clear to empty BEFORE toggling L_N / IN_ING fuzzy flags!
+        lruCtx.clear();
+        FCITX_ASSERT(lruCtx.empty());
+        ime.dict()->addWord(libime::PinyinDictionary::SystemDict, "li'hao",
+                            "礼好", -0.4F);
+        lruCtx.type("nihao");
+        lruCtx.clear();
+        FCITX_ASSERT(lruCtx.empty());
+
+        // Now toggle L_N while lruCtx is EMPTY -> must invalidate matchState_ LRU!
+        ime.setFuzzyFlags({libime::PinyinFuzzyFlag::Inner,
+                           libime::PinyinFuzzyFlag::PartialFinal,
+                           libime::PinyinFuzzyFlag::VE_UE,
+                           libime::PinyinFuzzyFlag::L_N});
+        lruCtx.type("nihao");
+        {
+            libime::PinyinContext coldFuzzy(&ime);
+            coldFuzzy.type("nihao");
+            assertSnapshotsIdentical(snapshotCandidates(coldFuzzy),
+                                     snapshotCandidates(lruCtx));
+            FCITX_ASSERT(lruCtx.candidateSet().contains("礼好"));
+        }
+
+        // 11b. setUseShuangpin toggle while empty must clear LRU.
+        lruCtx.clear();
+        lruCtx.setUseShuangpin(true);
+        lruCtx.type("94");
+        {
+            libime::PinyinContext coldSp(&ime);
+            coldSp.setUseShuangpin(true);
+            coldSp.type("94");
+            assertSnapshotsIdentical(snapshotCandidates(coldSp),
+                                     snapshotCandidates(lruCtx));
+        }
+        lruCtx.clear();
+        lruCtx.setUseShuangpin(false);
+        lruCtx.type("nihao");
+        {
+            libime::PinyinContext coldFull(&ime);
+            coldFull.type("nihao");
+            assertSnapshotsIdentical(snapshotCandidates(coldFull),
+                                     snapshotCandidates(lruCtx));
+        }
+
+        // 11c. addWord(UserDict) while empty must clear LRU across sentences.
+        lruCtx.clear();
+        ime.dict()->addWord(libime::PinyinDictionary::UserDict, "ni'hao",
+                            "自定义你好", -0.05F);
+        lruCtx.type("nihao");
+        {
+            libime::PinyinContext coldUser(&ime);
+            coldUser.type("nihao");
+            assertSnapshotsIdentical(snapshotCandidates(coldUser),
+                                     snapshotCandidates(lruCtx));
+            FCITX_ASSERT(lruCtx.candidateSet().contains("自定义你好"));
+        }
+        FCITX_ASSERT(ime.dict()->removeWord(libime::PinyinDictionary::UserDict,
+                                            "ni'hao", "自定义你好"));
+        ime.setFuzzyFlags(savedFlags);
+
+        // 11d. P2-1: KeyCosts + adjacent homophones (both cached PinyinContext
+        //      and uncached helper == nullptr matchPrefix) must match 100%.
+        ime.dict()->addWord(libime::PinyinDictionary::SystemDict, "ni'hao",
+                            "拟好甲", -1.1F);
+        ime.dict()->addWord(libime::PinyinDictionary::SystemDict, "ni'hao",
+                            "拟好乙", -1.2F);
+        libime::PinyinMatchState::KeyCosts costs(5);
+        for (auto &row : costs) {
+            row.fill(-1.5F);
+        }
+        // User typed "bihao" where 'b' had high touch likelihood for 'n'!
+        costs[0]['b' - 'a'] = 0.0F;
+        costs[0]['n' - 'a'] = -0.08F;
+        costs[1]['i' - 'a'] = 0.0F;
+        costs[2]['h' - 'a'] = 0.0F;
+        costs[3]['a' - 'a'] = 0.0F;
+        costs[4]['o' - 'a'] = 0.0F;
+
+        libime::PinyinContext kcWarm(&ime);
+        kcWarm.setKeyCosts(costs);
+        FCITX_ASSERT(kcWarm.matchKeyCosts() == costs);
+        FCITX_ASSERT(kcWarm.matchKeyCostOffset() == 0);
+        kcWarm.type("bihao");
+        const auto snap1 = snapshotCandidates(kcWarm);
+        kcWarm.clear();
+        kcWarm.setKeyCosts(costs);
+        kcWarm.type("bihao"); // hits retained cross-sentence matchCache!
+        assertSnapshotsIdentical(snap1, snapshotCandidates(kcWarm));
     }
 
     return 0;

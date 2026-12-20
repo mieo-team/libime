@@ -38,6 +38,10 @@ public:
     // Invalidate everything in the state.
     void clear();
 
+    // Clear only per-graph SegmentGraphNode* matched paths while preserving
+    // string-keyed trie/word LRU caches across sentences.
+    void clearMatchedPaths();
+
     // Invalidate a set of node, usually caused by the change of user input.
     void discardNode(const std::unordered_set<const SegmentGraphNode *> &node);
 

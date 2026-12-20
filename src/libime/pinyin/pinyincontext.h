@@ -43,11 +43,16 @@ public:
 
     // Per-keystroke correction costs, one entry per input byte (see PinyinMatchState).
     void setKeyCosts(PinyinMatchState::KeyCosts costs);
+    const PinyinMatchState::KeyCosts &matchKeyCosts() const;
+    size_t matchKeyCostOffset() const;
 
     void setCacheSize(size_t maxEntries);
     size_t cacheSize() const;
 
     const std::vector<SentenceResult> &candidates() const;
+
+    /// Read-only A* n-best extraction over the current decoded lattice.
+    std::vector<SentenceResult> decodeExtraNBest(size_t nbest) const;
 
     /**
      * Return the set of candidates, useful for deduplication.

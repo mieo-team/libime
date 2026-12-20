@@ -27,6 +27,11 @@ void PinyinMatchState::clear() {
     d->matchCacheMap_.clear();
 }
 
+void PinyinMatchState::clearMatchedPaths() {
+    FCITX_D();
+    d->matchedPaths_.clear();
+}
+
 void PinyinMatchState::discardNode(
     const std::unordered_set<const SegmentGraphNode *> &nodes) {
     FCITX_D();

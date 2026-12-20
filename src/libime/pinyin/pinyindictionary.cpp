@@ -383,6 +383,25 @@ PinyinDictionary::TrieType loadBinaryImpl(std::istream &in) {
     return trie;
 }
 
+bool isVowel(char ch) {
+    return ch == 'a' || ch == 'e' || ch == 'i' || ch == 'o' || ch == 'u' ||
+           ch == 'v';
+}
+
+bool isPureVowelFreeAbbr(std::string_view data) {
+    size_t letters = 0;
+    for (char ch : data) {
+        if (ch == '\'') {
+            continue;
+        }
+        if (ch < 'a' || ch > 'z' || isVowel(ch)) {
+            return false;
+        }
+        letters++;
+    }
+    return letters >= 2;
+}
+
 } // namespace
 
 class PinyinMatchContext {
@@ -401,7 +420,10 @@ public:
           partialLongWordLimit_(matchState->partialLongWordLimit()),
           keyCosts_(&matchState->keyCosts()),
           keyCostOffset_(matchState->keyCostOffset()),
-          cacheSize_(matchState->cacheSize()) {}
+          cacheSize_(matchState->cacheSize()),
+          hasKeyCosts_(keyCosts_ && !keyCosts_->empty()),
+          pureVowelFreeAbbr_(!spProfile_ && hasKeyCosts_ &&
+                             isPureVowelFreeAbbr(graph_.data())) {}
 
     explicit PinyinMatchContext(
         const SegmentGraph &graph, const GraphMatchCallback &callback,
@@ -427,6 +449,8 @@ public:
     const PinyinMatchState::KeyCosts *keyCosts_ = nullptr;
     size_t keyCostOffset_ = 0;
     size_t cacheSize_ = PinyinMatchStatePrivate::DefaultCacheSize;
+    bool hasKeyCosts_ = false;
+    bool pureVowelFreeAbbr_ = false;
 };
 
 namespace {
@@ -442,25 +466,6 @@ bool isPartialFinalLast(const PinyinMatchContext &context,
     return hasInnerPartialFinal(context) && &node == &context.graph_.end();
 }
 
-bool isVowel(char ch) {
-    return ch == 'a' || ch == 'e' || ch == 'i' || ch == 'o' || ch == 'u' ||
-           ch == 'v';
-}
-
-bool isPureVowelFreeAbbr(std::string_view data) {
-    size_t letters = 0;
-    for (char ch : data) {
-        if (ch == '\'') {
-            continue;
-        }
-        if (ch < 'a' || ch > 'z' || isVowel(ch)) {
-            return false;
-        }
-        letters++;
-    }
-    return letters >= 2;
-}
-
 } // namespace
 
 // A correction syllable is charged a flat 10 fuzzies. When the caller knows where each key
@@ -471,10 +476,8 @@ float keyCostAdjustment(const SegmentGraph &graph, const SegmentGraphPath &path,
                         std::string_view encodedPinyin,
                         uint64_t keyCorrectionMask,
                         const PinyinMatchState::KeyCosts &costs, size_t offset,
-                        bool fullPinyin) {
+                        bool pureVowelFreeAbbr) {
     float adjust = 0;
-    const bool pureVowelFreeAbbr =
-        fullPinyin && isPureVowelFreeAbbr(graph.data());
     size_t syl = 0;
     for (size_t k = 0; k + 1 < path.size() && (syl * 2) + 1 < encodedPinyin.size(); k++) {
         auto typed = graph.segment(*path[k], *path[k + 1]);
@@ -488,7 +491,7 @@ float keyCostAdjustment(const SegmentGraph &graph, const SegmentGraphPath &path,
         if (curSyl >= 64 || (keyCorrectionMask & (uint64_t{1} << curSyl)) == 0) {
             continue;
         }
-        auto intended = PinyinEncoder::initialFinalToPinyinString(
+        const auto intended = PinyinEncoder::initialFinalToPinyinStringView(
             static_cast<PinyinInitial>(encodedPinyin[curSyl * 2]),
             static_cast<PinyinFinal>(encodedPinyin[(curSyl * 2) + 1]));
         if (typed.size() != intended.size()) {
@@ -850,15 +853,29 @@ bool PinyinDictionaryPrivate::matchWordsForOnePath(
         }
         return false;
     };
-    auto foundOneWord = [&path, &prevNode, &matched, &context](
+    bool hasLastKeyCostAdj = false;
+    uint64_t lastKeyCorrectionMask = 0;
+    float lastKeyCostAdj = 0.0F;
+    std::string lastEncodedPinyin;
+    auto foundOneWord = [&path, &prevNode, &matched, &context,
+                         &hasLastKeyCostAdj, &lastKeyCorrectionMask,
+                         &lastKeyCostAdj, &lastEncodedPinyin](
                             std::string_view encodedPinyin, WordNode &word,
                             float cost, bool isCorrection,
                             uint64_t keyCorrectionMask) {
-        if (keyCorrectionMask != 0 && context.keyCosts_ && !context.keyCosts_->empty()) {
-            cost += keyCostAdjustment(context.graph_, path.path_, encodedPinyin,
-                                      keyCorrectionMask, *context.keyCosts_,
-                                      context.keyCostOffset_,
-                                      !context.spProfile_);
+        if (keyCorrectionMask != 0 && context.hasKeyCosts_) {
+            if (!hasLastKeyCostAdj ||
+                lastKeyCorrectionMask != keyCorrectionMask ||
+                lastEncodedPinyin != encodedPinyin) {
+                hasLastKeyCostAdj = true;
+                lastKeyCorrectionMask = keyCorrectionMask;
+                lastEncodedPinyin.assign(encodedPinyin);
+                lastKeyCostAdj = keyCostAdjustment(
+                    context.graph_, path.path_, encodedPinyin,
+                    keyCorrectionMask, *context.keyCosts_,
+                    context.keyCostOffset_, context.pureVowelFreeAbbr_);
+            }
+            cost += lastKeyCostAdj;
         }
         context.callback_(path.path_, word, cost,
                           std::make_unique<PinyinLatticeNodePrivate>(

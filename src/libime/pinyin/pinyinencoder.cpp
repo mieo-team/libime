@@ -765,28 +765,73 @@ bool PinyinEncoder::isValidInitialFinal(PinyinInitial initial,
     return false;
 }
 
+std::string_view
+PinyinEncoder::initialFinalToPinyinStringView(PinyinInitial initial,
+                                              PinyinFinal final) {
+    constexpr size_t kInitialSlots =
+        static_cast<size_t>(lastInitial - firstInitial + 1) + 1;
+    constexpr size_t kFinalSlots =
+        static_cast<size_t>(lastLetter - firstFinal + 1) + 1;
+
+    static const auto table = []() {
+        auto buildOne = [](PinyinInitial ini, PinyinFinal fin) -> std::string {
+            std::string result = PinyinEncoder::initialToString(ini);
+            std::string_view finalView;
+            switch (fin) {
+            case PinyinFinal::VE:
+            case PinyinFinal::V:
+                if (ini == PinyinInitial::N || ini == PinyinInitial::L) {
+                    finalView = (fin == PinyinFinal::VE)
+                                    ? std::string_view("üe")
+                                    : std::string_view("ü");
+                    break;
+                }
+                // FALLTHROUGH
+            default:
+                finalView = PinyinEncoder::finalToString(fin);
+                break;
+            }
+            result.append(finalView.data(), finalView.size());
+            return result;
+        };
+
+        std::array<std::array<std::string, kFinalSlots>, kInitialSlots> out;
+        for (size_t i = 0; i < kInitialSlots; ++i) {
+            const PinyinInitial ini =
+                (i == 0) ? PinyinInitial::Invalid
+                         : static_cast<PinyinInitial>(
+                               static_cast<char>(firstInitial + (i - 1)));
+            for (size_t f = 0; f < kFinalSlots; ++f) {
+                const PinyinFinal fin =
+                    (f == 0) ? PinyinFinal::Invalid
+                             : static_cast<PinyinFinal>(
+                                   static_cast<char>(firstFinal + (f - 1)));
+                out[i][f] = buildOne(ini, fin);
+            }
+        }
+        return out;
+    }();
+
+    const auto ic = static_cast<unsigned char>(initial);
+    const auto fc = static_cast<unsigned char>(final);
+    const size_t iSlot =
+        (ic >= static_cast<unsigned char>(firstInitial) &&
+         ic <= static_cast<unsigned char>(lastInitial))
+            ? (1 + static_cast<size_t>(
+                       ic - static_cast<unsigned char>(firstInitial)))
+            : 0;
+    const size_t fSlot =
+        (fc >= static_cast<unsigned char>(firstFinal) &&
+         fc <= static_cast<unsigned char>(lastLetter))
+            ? (1 + static_cast<size_t>(
+                       fc - static_cast<unsigned char>(firstFinal)))
+            : 0;
+    return table[iSlot][fSlot];
+}
+
 std::string PinyinEncoder::initialFinalToPinyinString(PinyinInitial initial,
                                                       PinyinFinal final) {
-    std::string result = initialToString(initial);
-    std::string finalString;
-    switch (final) {
-    case PinyinFinal::VE:
-    case PinyinFinal::V:
-        if (initial == PinyinInitial::N || initial == PinyinInitial::L) {
-            if (final == PinyinFinal::VE) {
-                finalString = "üe";
-            } else {
-                finalString = "ü";
-            }
-            break;
-        }
-        // FALLTHROUGH
-    default:
-        finalString = finalToString(final);
-        break;
-    }
-    result.append(finalString);
-    return result;
+    return std::string(initialFinalToPinyinStringView(initial, final));
 }
 
 namespace {

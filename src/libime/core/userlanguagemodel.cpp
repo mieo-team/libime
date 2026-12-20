@@ -136,6 +136,13 @@ float UserLanguageModel::score(const State &state, const WordNode &word,
         userScore = d->history_.score(prev, &word);
     }
     d->setWordToState(out, &word);
+    // zc fork: skip log-sum-exp when history weight is zero or userScore is at
+    // least 1e-3 below finite LM score (avoids +1 ULP drift at userScore == score
+    // while keeping <unk> blending intact when HistoryBigram is empty).
+    if (d->weight_ <= 0.0F ||
+        (std::isfinite(score) && userScore <= score - 1e-3F)) {
+        return score;
+    }
     return std::max(score, sum_log_prob(score + d->wa_, userScore + d->wb_));
 }
 
