@@ -1348,7 +1348,7 @@ void PinyinDictionary::setOverrideOrder(std::vector<size_t> order) {
     FCITX_D();
     if (d->overrideOrder_ != order) {
         d->overrideOrder_ = std::move(order);
-        emit<dictionaryChanged>(SystemDict);
+        emit<TrieDictionary::dictionaryChanged>(size_t{SystemDict});
     }
 }
 
