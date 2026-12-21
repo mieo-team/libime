@@ -27,6 +27,11 @@ void PinyinMatchState::clear() {
     d->matchCacheMap_.clear();
 }
 
+void PinyinMatchState::clearMatchedPaths() {
+    FCITX_D();
+    d->matchedPaths_.clear();
+}
+
 void PinyinMatchState::discardNode(
     const std::unordered_set<const SegmentGraphNode *> &nodes) {
     FCITX_D();
@@ -94,9 +99,36 @@ size_t PinyinMatchState::keyCostOffset() const {
     return d->keyCostOffset_;
 }
 
+void PinyinMatchState::setCacheSize(size_t maxEntries) {
+    FCITX_D();
+    d->cacheSize_ = maxEntries > 0 ? maxEntries : 1;
+    for (auto &entry : d->nodeCacheMap_) {
+        entry.second.setCapacity(d->cacheSize_);
+    }
+    for (auto &entry : d->matchCacheMap_) {
+        entry.second.setCapacity(d->cacheSize_);
+    }
+}
+
+size_t PinyinMatchState::cacheSize() const {
+    FCITX_D();
+    return d->cacheSize_;
+}
+
+void PinyinMatchState::ensureCachesForTrie(const PinyinTrie *trie) {
+    FCITX_D();
+    if (!trie) {
+        return;
+    }
+    d->nodeCacheMap_.try_emplace(trie, d->cacheSize_);
+    d->matchCacheMap_.try_emplace(trie, d->cacheSize_);
+}
+
 void PinyinMatchState::discardDictionary(size_t idx) {
     FCITX_D();
-    d->matchCacheMap_.erase(d->context_->ime()->dict()->trie(idx));
+    // zc fork: matchCacheMap_ stores shadow-filtered items across overrideOrder_,
+    // so mutating one dictionary invalidates cached shadow results as well.
+    d->matchCacheMap_.clear();
     d->nodeCacheMap_.erase(d->context_->ime()->dict()->trie(idx));
 }
 } // namespace libime

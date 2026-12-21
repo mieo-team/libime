@@ -190,12 +190,14 @@ static bool shouldEnableAbbrCvSplit(std::string_view pinyin) {
 
 template <typename Iter>
 LongestMatchResult longestMatch(Iter iter, Iter end, PinyinFuzzyFlags flags,
-                                const PinyinMap &map) {
+                                const PinyinMap &map,
+                                bool allowInvalidTailSpan) {
     if ((*iter == 'i' || *iter == 'u' || *iter == 'v') &&
         !flags.testAny(PinyinFuzzyFlags{PinyinFuzzyFlag::Correction,
                                         PinyinFuzzyFlag::Letter})) {
         return {.valid = false,
-                .match = std::string_view(&*iter, std::distance(iter, end)),
+                .match = std::string_view(
+                    &*iter, allowInvalidTailSpan ? std::distance(iter, end) : 1),
                 .isCompletePinyin = false};
     }
     if (std::distance(iter, end) > maxPinyinLength) {
@@ -211,8 +213,8 @@ LongestMatchResult longestMatch(Iter iter, Iter end, PinyinFuzzyFlags flags,
                         (range != "m" && range != "n" && range != "r")};
         }
         if (range.size() <= 2) {
-            auto iter = initialMap.right.find(std::string{range});
-            if (iter != initialMap.right.end()) {
+            if (PinyinEncoder::stringToInitialView(range) !=
+                PinyinInitial::Invalid) {
                 return {
                     .valid = true, .match = range, .isCompletePinyin = false};
             }
@@ -261,6 +263,8 @@ PinyinEncoder::parseUserPinyin(std::string userPinyin,
     }
 
     const auto &pinyinMap = profile ? profile->pinyinMap() : getPinyinMapV2();
+    const bool allowInvalidTailSpan = !flags.testAny(
+        PinyinFuzzyFlags{PinyinFuzzyFlag::Correction, PinyinFuzzyFlag::Letter});
     // zc fork: opt-in Ca/Ce/Co split for unsegmentable 3-16 letter pure abbreviations.
     const bool abbrCvSplit = flags.test(PinyinFuzzyFlag::AbbrCvSplit) &&
                              shouldEnableAbbrCvSplit(pinyin);
@@ -293,9 +297,18 @@ PinyinEncoder::parseUserPinyin(std::string userPinyin,
             q.push(top + 1);
             continue;
         }
-        for (const auto fuzzyFlags : flagsToTry) {
-            auto [valid, str, isCompletePinyin] =
-                longestMatch(iter, end, fuzzyFlags, pinyinMap);
+        for (size_t passIdx = 0; passIdx < flagsToTry.size(); ++passIdx) {
+            const auto fuzzyFlags = flagsToTry[passIdx];
+            auto [valid, str, isCompletePinyin] = longestMatch(
+                iter, end, fuzzyFlags, pinyinMap, allowInvalidTailSpan);
+
+            // zc fork: under Correction/Letter mode, allowInvalidTailSpan is
+            // false so non-Correction passes return 1-byte !valid on i/u/v;
+            // only passIdx == 0 emits the fallback edge on !valid while
+            // secondary passes exist solely to retain valid exact splits.
+            if (!valid && passIdx > 0) {
+                continue;
+            }
 
             // it's not complete a pinyin, no need to try
             if (!valid || !isCompletePinyin) {
@@ -331,10 +344,12 @@ PinyinEncoder::parseUserPinyin(std::string userPinyin,
                     hasMatchInMap(pinyinMap, str.substr(0, str.size() - 1),
                                   fuzzyFlags)) {
                     // str[0:-1] is also a full pinyin, check next pinyin
-                    auto nextMatch = longestMatch(iter + str.size(), end,
-                                                  fuzzyFlags, pinyinMap);
-                    auto nextMatchAlt = longestMatch(iter + str.size() - 1, end,
-                                                     fuzzyFlags, pinyinMap);
+                    auto nextMatch =
+                        longestMatch(iter + str.size(), end, fuzzyFlags,
+                                     pinyinMap, allowInvalidTailSpan);
+                    auto nextMatchAlt =
+                        longestMatch(iter + str.size() - 1, end, fuzzyFlags,
+                                     pinyinMap, allowInvalidTailSpan);
                     auto matchSizeAlt =
                         str.size() - 1 + nextMatchAlt.match.size();
 
@@ -654,12 +669,62 @@ const std::string &PinyinEncoder::initialToString(PinyinInitial initial) {
     return emptyString;
 }
 
-PinyinInitial PinyinEncoder::stringToInitial(const std::string &str) {
-    auto iter = initialMap.right.find(str);
-    if (iter != initialMap.right.end()) {
-        return iter->second;
+PinyinInitial PinyinEncoder::stringToInitialView(std::string_view str) {
+    if (str.empty()) {
+        return PinyinInitial::Zero;
+    }
+    if (str.size() == 1) {
+        static constexpr std::array<PinyinInitial, 26> kSingleLetterInitial = {
+            PinyinInitial::Invalid, // a
+            PinyinInitial::B,       // b
+            PinyinInitial::C,       // c
+            PinyinInitial::D,       // d
+            PinyinInitial::Invalid, // e
+            PinyinInitial::F,       // f
+            PinyinInitial::G,       // g
+            PinyinInitial::H,       // h
+            PinyinInitial::Invalid, // i
+            PinyinInitial::J,       // j
+            PinyinInitial::K,       // k
+            PinyinInitial::L,       // l
+            PinyinInitial::M,       // m
+            PinyinInitial::N,       // n
+            PinyinInitial::Invalid, // o
+            PinyinInitial::P,       // p
+            PinyinInitial::Q,       // q
+            PinyinInitial::R,       // r
+            PinyinInitial::S,       // s
+            PinyinInitial::T,       // t
+            PinyinInitial::Invalid, // u
+            PinyinInitial::Invalid, // v
+            PinyinInitial::W,       // w
+            PinyinInitial::X,       // x
+            PinyinInitial::Y,       // y
+            PinyinInitial::Z,       // z
+        };
+        const char ch = str[0];
+        if (ch >= 'a' && ch <= 'z') {
+            return kSingleLetterInitial[static_cast<size_t>(ch - 'a')];
+        }
+        return PinyinInitial::Invalid;
+    }
+    if (str.size() == 2 && str[1] == 'h') {
+        switch (str[0]) {
+        case 'z':
+            return PinyinInitial::ZH;
+        case 'c':
+            return PinyinInitial::CH;
+        case 's':
+            return PinyinInitial::SH;
+        default:
+            break;
+        }
     }
     return PinyinInitial::Invalid;
+}
+
+PinyinInitial PinyinEncoder::stringToInitial(const std::string &str) {
+    return stringToInitialView(str);
 }
 
 const std::string &PinyinEncoder::finalToString(PinyinFinal final) {
@@ -700,28 +765,73 @@ bool PinyinEncoder::isValidInitialFinal(PinyinInitial initial,
     return false;
 }
 
+std::string_view
+PinyinEncoder::initialFinalToPinyinStringView(PinyinInitial initial,
+                                              PinyinFinal final) {
+    constexpr size_t kInitialSlots =
+        static_cast<size_t>(lastInitial - firstInitial + 1) + 1;
+    constexpr size_t kFinalSlots =
+        static_cast<size_t>(lastLetter - firstFinal + 1) + 1;
+
+    static const auto table = []() {
+        auto buildOne = [](PinyinInitial ini, PinyinFinal fin) -> std::string {
+            std::string result = PinyinEncoder::initialToString(ini);
+            std::string_view finalView;
+            switch (fin) {
+            case PinyinFinal::VE:
+            case PinyinFinal::V:
+                if (ini == PinyinInitial::N || ini == PinyinInitial::L) {
+                    finalView = (fin == PinyinFinal::VE)
+                                    ? std::string_view("üe")
+                                    : std::string_view("ü");
+                    break;
+                }
+                // FALLTHROUGH
+            default:
+                finalView = PinyinEncoder::finalToString(fin);
+                break;
+            }
+            result.append(finalView.data(), finalView.size());
+            return result;
+        };
+
+        std::array<std::array<std::string, kFinalSlots>, kInitialSlots> out;
+        for (size_t i = 0; i < kInitialSlots; ++i) {
+            const PinyinInitial ini =
+                (i == 0) ? PinyinInitial::Invalid
+                         : static_cast<PinyinInitial>(
+                               static_cast<char>(firstInitial + (i - 1)));
+            for (size_t f = 0; f < kFinalSlots; ++f) {
+                const PinyinFinal fin =
+                    (f == 0) ? PinyinFinal::Invalid
+                             : static_cast<PinyinFinal>(
+                                   static_cast<char>(firstFinal + (f - 1)));
+                out[i][f] = buildOne(ini, fin);
+            }
+        }
+        return out;
+    }();
+
+    const auto ic = static_cast<unsigned char>(initial);
+    const auto fc = static_cast<unsigned char>(final);
+    const size_t iSlot =
+        (ic >= static_cast<unsigned char>(firstInitial) &&
+         ic <= static_cast<unsigned char>(lastInitial))
+            ? (1 + static_cast<size_t>(
+                       ic - static_cast<unsigned char>(firstInitial)))
+            : 0;
+    const size_t fSlot =
+        (fc >= static_cast<unsigned char>(firstFinal) &&
+         fc <= static_cast<unsigned char>(lastLetter))
+            ? (1 + static_cast<size_t>(
+                       fc - static_cast<unsigned char>(firstFinal)))
+            : 0;
+    return table[iSlot][fSlot];
+}
+
 std::string PinyinEncoder::initialFinalToPinyinString(PinyinInitial initial,
                                                       PinyinFinal final) {
-    std::string result = initialToString(initial);
-    std::string finalString;
-    switch (final) {
-    case PinyinFinal::VE:
-    case PinyinFinal::V:
-        if (initial == PinyinInitial::N || initial == PinyinInitial::L) {
-            if (final == PinyinFinal::VE) {
-                finalString = "üe";
-            } else {
-                finalString = "ü";
-            }
-            break;
-        }
-        // FALLTHROUGH
-    default:
-        finalString = finalToString(final);
-        break;
-    }
-    result.append(finalString);
-    return result;
+    return std::string(initialFinalToPinyinStringView(initial, final));
 }
 
 namespace {

@@ -21,6 +21,8 @@ class PinyinMatchStatePrivate;
 class SegmentGraphNode;
 class ShuangpinProfile;
 class PinyinContext;
+template <typename T>
+class DATrie;
 
 // Provides caching mechanism used by PinyinContext.
 class LIBIMEPINYIN_EXPORT PinyinMatchState {
@@ -35,6 +37,10 @@ public:
 
     // Invalidate everything in the state.
     void clear();
+
+    // Clear only per-graph SegmentGraphNode* matched paths while preserving
+    // string-keyed trie/word LRU caches across sentences.
+    void clearMatchedPaths();
 
     // Invalidate a set of node, usually caused by the change of user input.
     void discardNode(const std::unordered_set<const SegmentGraphNode *> &node);
@@ -55,6 +61,10 @@ public:
     // rest of the input, so graph positions start at 0 there while key costs index the whole input.
     void setKeyCostOffset(size_t offset);
     size_t keyCostOffset() const;
+
+    void setCacheSize(size_t maxEntries);
+    size_t cacheSize() const;
+    void ensureCachesForTrie(const DATrie<float> *trie);
 
 private:
     std::unique_ptr<PinyinMatchStatePrivate> d_ptr;

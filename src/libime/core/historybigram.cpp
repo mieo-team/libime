@@ -15,6 +15,7 @@
 #include <iterator>
 #include <list>
 #include <memory>
+#include <optional>
 #include <ostream>
 #include <ranges>
 #include <stdexcept>
@@ -85,19 +86,29 @@ struct WeightedTrie {
 public:
     WeightedTrie() = default;
 
-    void clear() { trie_.clear(); }
+    void clear() {
+        trie_.clear();
+        weightedSize_ = 0;
+        hasEntries_ = false;
+    }
+
+    bool hasEntries() const { return hasEntries_; }
 
     const TrieType &trie() const { return trie_; }
 
     int32_t weightedSize() const { return weightedSize_; }
 
-    int32_t freq(WordWithCodeView wordAndCode) const {
+    template <typename CodeGetter>
+    int32_t freqLazy(std::string_view word, const CodeGetter &getCode) const {
+        if (!hasEntries_) {
+            return 0;
+        }
         // If query with code, the match will be {word, ""} + {word, code}.
         // If query without code, the match will be {word, ""} + {word,
         // separator}.
         TrieType::position_type pos = 0;
-        auto result = 0;
-        auto v = trie_.traverse(wordAndCode.first, pos);
+        int32_t result = 0;
+        auto v = trie_.traverse(word, pos);
         if (TrieType::isValid(v)) {
             result += v;
         } else if (TrieType::isNoPath(v)) {
@@ -106,8 +117,9 @@ public:
         const char separator[] = {wordCodeSeparator, '\0'};
         v = trie_.traverse(separator, pos);
         if (!TrieType::isNoPath(v)) {
-            if (!wordAndCode.second.empty()) {
-                v = trie_.traverse(wordAndCode.second, pos);
+            const std::string_view code = getCode();
+            if (!code.empty()) {
+                v = trie_.traverse(code, pos);
                 if (TrieType::isValid(v)) {
                     result += v;
                 }
@@ -127,12 +139,24 @@ public:
         return result;
     }
 
-    int32_t freq(WordWithCodeView prev, WordWithCodeView next) const {
+    int32_t freq(WordWithCodeView wordAndCode) const {
+        return freqLazy(wordAndCode.first,
+                        [code = wordAndCode.second]() { return code; });
+    }
+
+    template <typename PrevCodeGetter, typename NextCodeGetter>
+    int32_t freqLazy(std::string_view prevWord,
+                     const PrevCodeGetter &getPrevCode,
+                     std::string_view nextWord,
+                     const NextCodeGetter &getNextCode) const {
+        if (!hasEntries_) {
+            return 0;
+        }
         const char bigramSeparatorString[] = {bigramSeparator, '\0'};
         TrieType::position_type pos = 0;
-        auto result = 0;
+        int32_t result = 0;
         auto v =
-            trie_.traverse(pos, prev.first, bigramSeparatorString, next.first);
+            trie_.traverse(pos, prevWord, bigramSeparatorString, nextWord);
         if (TrieType::isValid(v)) {
             result += v;
         } else if (TrieType::isNoPath(v)) {
@@ -141,30 +165,32 @@ public:
         const char separator[] = {wordCodeSeparator, '\0'};
         v = trie_.traverse(separator, pos);
         if (!TrieType::isNoPath(v)) {
-            if (!prev.second.empty() && !next.second.empty()) {
-                v = trie_.traverse(pos, prev.second, bigramSeparatorString,
-                                   next.second);
+            const std::string_view prevCode = getPrevCode();
+            const std::string_view nextCode = getNextCode();
+            if (!prevCode.empty() && !nextCode.empty()) {
+                v = trie_.traverse(pos, prevCode, bigramSeparatorString,
+                                   nextCode);
                 if (TrieType::isValid(v)) {
                     result += v;
                 }
             } else {
-                if (!prev.second.empty()) {
-                    v = trie_.traverse(pos, prev.second, bigramSeparatorString);
+                if (!prevCode.empty()) {
+                    v = trie_.traverse(pos, prevCode, bigramSeparatorString);
                     if (TrieType::isNoPath(v)) {
                         return result;
                     }
                 }
-                if (!next.second.empty()) {
+                if (!nextCode.empty()) {
                     trie_.foreach(
-                        [this, &result, &next](TrieType::value_type value,
-                                               size_t len,
-                                               TrieType::position_type pos) {
-                            if (len < next.second.size()) {
+                        [this, &result, nextCode](TrieType::value_type value,
+                                                  size_t len,
+                                                  TrieType::position_type pos) {
+                            if (len < nextCode.size()) {
                                 return true;
                             }
                             std::string codeInTrie;
                             trie().suffix(codeInTrie, len, pos);
-                            if (codeInTrie.ends_with(next.second)) {
+                            if (codeInTrie.ends_with(nextCode)) {
                                 result += value;
                             }
                             return true;
@@ -184,10 +210,16 @@ public:
         return result;
     }
 
+    int32_t freq(WordWithCodeView prev, WordWithCodeView next) const {
+        return freqLazy(prev.first, [code = prev.second]() { return code; },
+                        next.first, [code = next.second]() { return code; });
+    }
+
     void incFreqImpl(const std::string &s, int32_t delta) {
         trie_.update(s.data(), s.size(),
                      [delta](int32_t v) { return v + delta; });
         weightedSize_ += delta;
+        hasEntries_ = true;
     }
 
     void incFreq(WordWithCodeView wordAndCode, int32_t delta) {
@@ -249,6 +281,7 @@ private:
     }
 
     int32_t weightedSize_ = 0;
+    bool hasEntries_ = false;
     TrieType trie_;
 };
 
@@ -420,8 +453,26 @@ public:
 
     int32_t unigramFreq(WordWithCodeView s) const { return unigram_.freq(s); }
 
+    template <typename CodeGetter>
+    int32_t unigramFreqLazy(std::string_view word,
+                            const CodeGetter &getCode) const {
+        return unigram_.freqLazy(word, getCode);
+    }
+
     int32_t bigramFreq(WordWithCodeView s, WordWithCodeView s2) const {
         return bigram_.freq(s, s2);
+    }
+
+    template <typename PrevCodeGetter, typename NextCodeGetter>
+    int32_t bigramFreqLazy(std::string_view prevWord,
+                           const PrevCodeGetter &getPrevCode,
+                           std::string_view nextWord,
+                           const NextCodeGetter &getNextCode) const {
+        return bigram_.freqLazy(prevWord, getPrevCode, nextWord, getNextCode);
+    }
+
+    bool hasEntries() const {
+        return unigram_.hasEntries() || bigram_.hasEntries();
     }
 
     bool isUnknown(WordWithCodeView word) const {
@@ -538,11 +589,34 @@ public:
         }
     }
 
+    bool hasEntries() const {
+        for (const auto &pool : pools_) {
+            if (pool.hasEntries()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     float unigramFreq(WordWithCodeView word) const {
         assert(pools_.size() == poolWeight_.size());
         float freq = 0;
         for (size_t i = 0; i < pools_.size(); i++) {
             freq += pools_[i].unigramFreq(word) * poolWeight_[i];
+        }
+        return freq;
+    }
+
+    template <typename CodeGetter>
+    float unigramFreqLazy(std::string_view word,
+                          const CodeGetter &getCode) const {
+        assert(pools_.size() == poolWeight_.size());
+        float freq = 0;
+        for (size_t i = 0; i < pools_.size(); i++) {
+            if (pools_[i].hasEntries()) {
+                freq +=
+                    pools_[i].unigramFreqLazy(word, getCode) * poolWeight_[i];
+            }
         }
         return freq;
     }
@@ -554,6 +628,61 @@ public:
             freq += pools_[i].bigramFreq(prev, cur) * poolWeight_[i];
         }
         return freq;
+    }
+
+    template <typename PrevCodeGetter, typename NextCodeGetter>
+    float bigramFreqLazy(std::string_view prevWord,
+                         const PrevCodeGetter &getPrevCode,
+                         std::string_view nextWord,
+                         const NextCodeGetter &getNextCode) const {
+        assert(pools_.size() == poolWeight_.size());
+        float freq = 0;
+        for (size_t i = 0; i < pools_.size(); i++) {
+            if (pools_[i].hasEntries()) {
+                freq += pools_[i].bigramFreqLazy(prevWord, getPrevCode,
+                                                 nextWord, getNextCode) *
+                        poolWeight_[i];
+            }
+        }
+        return freq;
+    }
+
+    template <typename PrevCodeGetter, typename NextCodeGetter>
+    float scoreLazy(std::string_view prevWord,
+                    const PrevCodeGetter &getPrevCode,
+                    std::string_view curWord,
+                    const NextCodeGetter &getCurCode) const {
+        if (!hasEntries()) {
+            return unknown_;
+        }
+        if (prevWord.empty()) {
+            prevWord = "<s>";
+        }
+        if (curWord.empty()) {
+            curWord = "<unk>";
+        }
+
+        const float bigramWeight = useOnlyUnigram_ ? 0.0F : 0.8F;
+        // add 0.5 to avoid div 0
+        float pr = 0.0F;
+        if (!useOnlyUnigram_) {
+            const auto bf =
+                bigramFreqLazy(prevWord, getPrevCode, curWord, getCurCode);
+            if (bf > 0.0F) {
+                const auto uf0 = unigramFreqLazy(prevWord, getPrevCode);
+                pr += bigramWeight * bf / (uf0 + (poolWeight_[0] / 2.0F));
+            }
+        }
+        const auto uf1 = unigramFreqLazy(curWord, getCurCode);
+        pr += (1.0F - bigramWeight) * uf1 /
+              (unigramSize() + (poolWeight_[0] / 2.0F));
+
+        pr = std::min<float>(pr, 1.0F);
+        if (pr == 0) {
+            return unknown_;
+        }
+
+        return std::log10(pr);
     }
 
     float unigramSize() const {
@@ -660,30 +789,8 @@ float HistoryBigram::score(std::string_view prev, std::string_view cur) const {
 float HistoryBigram::scoreWithCode(WordWithCodeView prev,
                                    WordWithCodeView cur) const {
     FCITX_D();
-    if (prev.first.empty()) {
-        prev.first = "<s>";
-    }
-    if (cur.first.empty()) {
-        cur.first = "<unk>";
-    }
-
-    auto uf0 = d->unigramFreq(prev);
-    auto bf = d->bigramFreq(prev, cur);
-    auto uf1 = d->unigramFreq(cur);
-
-    float bigramWeight = d->useOnlyUnigram_ ? 0.0F : 0.8F;
-    // add 0.5 to avoid div 0
-    float pr = 0.0F;
-    pr += bigramWeight * bf / (uf0 + (d->poolWeight_[0] / 2.0F));
-    pr += (1.0F - bigramWeight) * uf1 /
-          (d->unigramSize() + (d->poolWeight_[0] / 2.0F));
-
-    pr = std::min<float>(pr, 1.0F);
-    if (pr == 0) {
-        return d->unknown_;
-    }
-
-    return std::log10(pr);
+    return d->scoreLazy(prev.first, [code = prev.second]() { return code; },
+                        cur.first, [code = cur.second]() { return code; });
 }
 
 void HistoryBigram::load(std::istream &in) {
@@ -820,9 +927,34 @@ float HistoryBigram::score(const WordNode *prev, const WordNode *cur) const {
 float HistoryBigram::scoreWithCode(
     const WordNode *prev, const WordNode *cur,
     const ValidationCodeExtractor &extractor) const {
-    return scoreWithCode(
-        {prev ? prev->word() : "", extractor && prev ? extractor(prev) : ""},
-        {cur ? cur->word() : "", extractor && cur ? extractor(cur) : ""});
+    FCITX_D();
+    if (!d->hasEntries()) {
+        return d->unknown_;
+    }
+    std::optional<std::string> prevCode;
+    std::optional<std::string> curCode;
+    auto getPrevCode = [&]() -> std::string_view {
+        if (!extractor || !prev) {
+            return {};
+        }
+        if (!prevCode.has_value()) {
+            prevCode = extractor(prev);
+        }
+        return *prevCode;
+    };
+    auto getCurCode = [&]() -> std::string_view {
+        if (!extractor || !cur) {
+            return {};
+        }
+        if (!curCode.has_value()) {
+            curCode = extractor(cur);
+        }
+        return *curCode;
+    };
+    return d->scoreLazy(prev ? std::string_view(prev->word()) : std::string_view{},
+                        getPrevCode,
+                        cur ? std::string_view(cur->word()) : std::string_view{},
+                        getCurCode);
 }
 
 void HistoryBigram::addWithContext(const std::vector<WordWithCode> &context,

@@ -8,6 +8,8 @@
 #include <cassert>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <deque>
 #include <functional>
 #include <iterator>
 #include <limits>
@@ -118,7 +120,7 @@ CandidateDedupByPinyin candidateDedupByPinyin(const SentenceResult &candidate) {
 
 struct CandidateDedupBySelectRange {
     std::string text_;
-    std::string end_;
+    size_t end_ = 0;
 
     bool operator==(const CandidateDedupBySelectRange &other) const {
         return text_ == other.text_ && end_ == other.end_;
@@ -128,7 +130,7 @@ struct CandidateDedupBySelectRange {
 struct CandidateDedupBySelectRangeHash {
     size_t operator()(const CandidateDedupBySelectRange &key) const {
         size_t seed = std::hash<std::string>()(key.text_);
-        boost::hash_combine(seed, std::hash<std::string>()(key.end_));
+        boost::hash_combine(seed, std::hash<size_t>()(key.end_));
         return seed;
     }
 };
@@ -136,8 +138,52 @@ struct CandidateDedupBySelectRangeHash {
 CandidateDedupBySelectRange
 candidateDedupBySelectRange(const SentenceResult &candidate) {
     return {.text_ = candidate.toString(),
-            .end_ = std::to_string(candidateSelectTo(candidate))};
+            .end_ = candidateSelectTo(candidate)};
 }
+
+inline size_t avalancheHash(size_t h) {
+    if constexpr (sizeof(size_t) >= 8) {
+        h ^= h >> 33;
+        h *= static_cast<size_t>(0xff51afd7ed558ccdULL);
+        h ^= h >> 33;
+        h *= static_cast<size_t>(0xc4ceb9fe1a85ec53ULL);
+        h ^= h >> 33;
+    } else {
+        h ^= h >> 16;
+        h *= static_cast<size_t>(0x85ebca6bU);
+        h ^= h >> 13;
+        h *= static_cast<size_t>(0xc2b2ae35U);
+        h ^= h >> 16;
+    }
+    return h;
+}
+
+inline size_t hashPinyinViewPair(std::string_view text,
+                                 std::string_view fullPinyin) {
+    size_t seed = std::hash<std::string_view>()(text);
+    boost::hash_combine(seed, std::hash<std::string_view>()(fullPinyin));
+    return avalancheHash(seed);
+}
+
+inline size_t hashSelectRangeView(std::string_view text, size_t end) {
+    size_t seed = std::hash<std::string_view>()(text);
+    boost::hash_combine(seed, std::hash<size_t>()(end));
+    return avalancheHash(seed);
+}
+
+struct FlatPinyinDedupSlot {
+    size_t hash_ = 0;
+    std::string_view text_;
+    std::string_view fullPinyin_;
+    bool occupied_ = false;
+};
+
+struct FlatRangeDedupSlot {
+    size_t hash_ = 0;
+    std::string_view text_;
+    size_t end_ = 0;
+    bool occupied_ = false;
+};
 
 bool hasCorrection(const SentenceResult &candidate) {
     return std::ranges::any_of(
@@ -162,7 +208,8 @@ public:
     Lattice lattice_;
     PinyinMatchState matchState_;
     std::vector<SentenceResult> candidates_;
-    std::unordered_set<std::string> candidatesSet_;
+    mutable bool candidatesSetDirty_ = false;
+    mutable std::unordered_set<std::string> candidatesSet_;
     mutable bool candidatesToCursorNeedUpdate_ = true;
     mutable std::vector<SentenceResult> candidatesToCursor_;
     mutable std::unordered_set<std::string> candidatesToCursorSet_;
@@ -198,14 +245,33 @@ public:
         candidatesToCursor_.clear();
         candidatesToCursorNeedUpdate_ = false;
         candidatesSet_.clear();
+        candidatesSetDirty_ = false;
         candidatesToCursorSet_.clear();
     }
 
-    // zc fork: discard cached lattice/matchState/segs whenever root LM state changes
-    // (prevents dangling WordNode* pointers into contextWords_ and stale <s> root state).
+    void ensureCandidatesSet() const {
+        if (!candidatesSetDirty_) {
+            return;
+        }
+        candidatesSetDirty_ = false;
+        candidatesSet_.clear();
+        candidatesSet_.reserve(candidates_.size());
+        for (const auto &cand : candidates_) {
+            const auto &sent = cand.sentence();
+            if (sent.size() == 1) {
+                candidatesSet_.insert(sent[0]->word());
+            } else {
+                candidatesSet_.insert(cand.toString());
+            }
+        }
+    }
+
+    // zc fork: discard cached lattice/matchedPaths/segs whenever root LM state changes
+    // (prevents dangling WordNode* pointers into contextWords_ and stale <s> root state)
+    // while retaining bounded string-keyed trie/word LRU caches across sentences.
     void resetDecodeCache() {
         lattice_.clear();
-        matchState_.clear();
+        matchState_.clearMatchedPaths();
         segs_ = SegmentGraph();
     }
 
@@ -272,6 +338,7 @@ public:
         std::unordered_set<CandidateDedupBySelectRange,
                            CandidateDedupBySelectRangeHash>
             duplicateByRange;
+        duplicateByRange.reserve(candidatesToCursor_.size());
         std::erase_if(
             candidatesToCursor_,
             [&duplicateByRange](const SentenceResult &candidate) {
@@ -439,8 +506,11 @@ PinyinContext::PinyinContext(PinyinIME *ime)
     : InputBuffer(fcitx::InputBufferOption::AsciiOnly),
       d_ptr(std::make_unique<PinyinContextPrivate>(this, ime)) {
     FCITX_D();
-    d->conn_.emplace_back(
-        ime->connect<PinyinIME::optionChanged>([this]() { clear(); }));
+    d->conn_.emplace_back(ime->connect<PinyinIME::optionChanged>([this]() {
+        FCITX_D();
+        d->matchState_.clear();
+        clear();
+    }));
     d->conn_.emplace_back(
         ime->dict()->connect<PinyinDictionary::dictionaryChanged>(
             [this](size_t) {
@@ -453,8 +523,10 @@ PinyinContext::~PinyinContext() {}
 
 void PinyinContext::setUseShuangpin(bool sp) {
     FCITX_D();
-    d->sp_ = sp;
-    d->matchState_.clear();
+    if (d->sp_ != sp) {
+        d->sp_ = sp;
+        d->matchState_.clear();
+    }
 }
 
 bool PinyinContext::useShuangpin() const {
@@ -465,6 +537,26 @@ bool PinyinContext::useShuangpin() const {
 void PinyinContext::setKeyCosts(PinyinMatchState::KeyCosts costs) {
     FCITX_D();
     d->matchState_.setKeyCosts(std::move(costs));
+}
+
+const PinyinMatchState::KeyCosts &PinyinContext::matchKeyCosts() const {
+    FCITX_D();
+    return d->matchState_.keyCosts();
+}
+
+size_t PinyinContext::matchKeyCostOffset() const {
+    FCITX_D();
+    return d->matchState_.keyCostOffset();
+}
+
+void PinyinContext::setCacheSize(size_t maxEntries) {
+    FCITX_D();
+    d->matchState_.setCacheSize(maxEntries);
+}
+
+size_t PinyinContext::cacheSize() const {
+    FCITX_D();
+    return d->matchState_.cacheSize();
 }
 
 void PinyinContext::setMaxSentenceLength(int length) {
@@ -509,9 +601,21 @@ void PinyinContext::erase(size_t from, size_t to) {
     if (from == 0 && to >= size()) {
         FCITX_D();
         d->clearCandidates();
+        if (d->candidates_.capacity() > 256) {
+            d->candidates_.shrink_to_fit();
+        }
+        if (d->candidatesToCursor_.capacity() > 256) {
+            d->candidatesToCursor_.shrink_to_fit();
+        }
+        if (d->candidatesSet_.bucket_count() > 256) {
+            d->candidatesSet_ = std::unordered_set<std::string>();
+        }
+        if (d->candidatesToCursorSet_.bucket_count() > 256) {
+            d->candidatesToCursorSet_ = std::unordered_set<std::string>();
+        }
         d->selected_.clear();
         d->lattice_.clear();
-        d->matchState_.clear();
+        d->matchState_.clearMatchedPaths();
         d->segs_ = SegmentGraph();
     } else {
         cancelTill(from);
@@ -591,7 +695,29 @@ const std::vector<SentenceResult> &PinyinContext::candidates() const {
 
 const std::unordered_set<std::string> &PinyinContext::candidateSet() const {
     FCITX_D();
+    d->ensureCandidatesSet();
     return d->candidatesSet_;
+}
+
+std::vector<SentenceResult> PinyinContext::decodeExtraNBest(size_t nbest) const {
+    FCITX_D();
+    if (empty() || selected() || useShuangpin() || nbest == 0 ||
+        d->lattice_.sentenceSize() == 0) {
+        return {};
+    }
+    if (nbest <= d->ime_->nbest()) {
+        const size_t wanted =
+            std::min(d->lattice_.sentenceSize(), nbest == 1 ? size_t{1} : nbest + 1);
+        std::vector<SentenceResult> out;
+        out.reserve(wanted);
+        for (size_t i = 0; i < wanted; ++i) {
+            out.push_back(d->lattice_.sentence(i));
+        }
+        return out;
+    }
+    return d->ime_->decoder()->decodeExtraNBest(
+        d->segs_, d->lattice_, nbest, d->ime_->maxDistance(),
+        d->ime_->minPath(), d->ime_->beamSize());
 }
 
 const std::vector<SentenceResult> &PinyinContext::candidatesToCursor() const {
@@ -607,6 +733,7 @@ const std::unordered_set<std::string> &
 PinyinContext::candidatesToCursorSet() const {
     FCITX_D();
     if (!d->needCandidatesToCursor()) {
+        d->ensureCandidatesSet();
         return d->candidatesSet_;
     }
     d->updateCandidatesToCursor();
@@ -727,10 +854,10 @@ void PinyinContext::update() {
             });
         auto &graph = d->segs_;
 
-        d->ime_->decoder()->decode(d->lattice_, d->segs_, d->ime_->nbest(),
-                                   state, d->ime_->maxDistance(),
-                                   d->ime_->minPath(), d->ime_->beamSize(),
-                                   d->ime_->frameSize(), &d->matchState_);
+        const bool decoded = d->ime_->decoder()->decode(
+            d->lattice_, d->segs_, d->ime_->nbest(), state,
+            d->ime_->maxDistance(), d->ime_->minPath(), d->ime_->beamSize(),
+            d->ime_->frameSize(), &d->matchState_);
 
         d->clearCandidates();
 
@@ -783,7 +910,7 @@ void PinyinContext::update() {
                         }
                         const bool isInitial =
                             seg.size() <= 2 &&
-                            PinyinEncoder::stringToInitial(std::string(seg)) !=
+                            PinyinEncoder::stringToInitialView(seg) !=
                                 PinyinInitial::Invalid;
                         bool hasBaseSyllable = false;
                         bool isExactComplete = false;
@@ -820,6 +947,16 @@ void PinyinContext::update() {
                             bestExactBare = std::min(bestExactBare, candBare);
                         }
                     }
+                }
+                if (!nonTypoFlags.test(PinyinFuzzyFlag::Letter) &&
+                    !graph.nodes(idx).empty() &&
+                    (graph.data()[idx] == 'i' || graph.data()[idx] == 'u' ||
+                     graph.data()[idx] == 'v')) {
+                    // zc fork: preserve legacy 1-step fallback distance on
+                    // reachable non-Letter i/u/v boundary nodes after L0a stops
+                    // materializing the invalid [idx, end) tail edge in SegmentGraph.
+                    bestAnyDist = std::min<size_t>(bestAnyDist, 1);
+                    bestAnyBare = 0;
                 }
                 if (bestExactDist != std::numeric_limits<size_t>::max()) {
                     exactDistToEnd[idx] = bestExactDist;
@@ -890,6 +1027,11 @@ void PinyinContext::update() {
             }
 
             // This part is the phrase that's constructable from lattice.
+            // DecoderPrivate::forwardSearch sorts lattice_.nodes(&graphNode) in
+            // descending score() order, so once a non-bos node falls at or
+            // below (min, max - maxDistance) no later node in this bucket can
+            // pass the threshold.
+            const float maxDistance = d->ime_->maxDistance();
             for (const auto &graphNode : graph.nodes(i)) {
                 auto distance = useShuangpin()
                                     ? graph.distanceToEnd(graphNode)
@@ -899,9 +1041,16 @@ void PinyinContext::update() {
                     static_cast<float>(bareToEnd[graphNode.index()]) *
                         bareInitialPenalty;
                 for (const auto &latticeNode : d->lattice_.nodes(&graphNode)) {
-                    if (latticeNode.from() != bos &&
-                        latticeNode.score() > min &&
-                        latticeNode.score() + d->ime_->maxDistance() > max &&
+                    if (latticeNode.from() == bos) {
+                        continue;
+                    }
+                    if (decoded &&
+                        (latticeNode.score() <= min ||
+                         latticeNode.score() + maxDistance <= max)) {
+                        break;
+                    }
+                    if (latticeNode.score() > min &&
+                        latticeNode.score() + maxDistance > max &&
                         !static_cast<const PinyinLatticeNode &>(latticeNode)
                              .anyCorrectionOnPath()) {
                         d->candidates_.push_back(
@@ -913,53 +1062,119 @@ void PinyinContext::update() {
         std::sort(d->candidates_.begin() + beginSize, d->candidates_.end(),
                   std::greater<>());
         {
-            size_t index = 0;
-            size_t count = 0;
-            const auto limit = d->ime_->wordCandidateLimit();
-            std::unordered_set<CandidateDedupByPinyin,
-                               CandidateDedupByPinyinHash>
-                duplicateByPinyin;
-            std::unordered_set<CandidateDedupBySelectRange,
-                               CandidateDedupBySelectRangeHash>
-                duplicateByRange;
-            auto &candidatesSet = d->candidatesSet_;
-            candidatesSet.clear();
-            std::erase_if(
-                d->candidates_,
-                [&candidatesSet, &duplicateByPinyin, &duplicateByRange, &index,
-                 &count, beginSize, limit](const SentenceResult &candidate) {
-                    bool beforeBeginSize = index++ < beginSize;
-                    auto byPinyin = candidateDedupByPinyin(candidate);
-                    if (duplicateByPinyin.contains(byPinyin)) {
-                        return true;
-                    }
-                    auto byRange = candidateDedupBySelectRange(candidate);
-                    if (duplicateByRange.contains(byRange) &&
-                        hasCorrection(candidate)) {
-                        return true;
-                    }
+            const size_t totalCandidates = d->candidates_.size();
+            if (totalCandidates > 0) {
+                size_t index = 0;
+                size_t count = 0;
+                const auto limit = d->ime_->wordCandidateLimit();
+                size_t tableCap = 16;
+                const size_t minCap =
+                    totalCandidates > (std::numeric_limits<size_t>::max() / 4)
+                        ? totalCandidates + 1
+                        : totalCandidates * 2;
+                while (tableCap < minCap) {
+                    tableCap <<= 1;
+                }
+                const size_t mask = tableCap - 1;
+                std::vector<FlatPinyinDedupSlot> duplicateByPinyin(tableCap);
+                std::vector<FlatRangeDedupSlot> duplicateByRange(tableCap);
+                std::deque<std::string> multiTextPool;
+                std::deque<std::string> multiPinyinPool;
 
-                    if (!beforeBeginSize && limit) {
-                        const bool isSinglePinyinWord =
-                            candidate.sentence().size() == 1 &&
-                            candidate.sentence()
-                                    .front()
-                                    ->as<PinyinLatticeNode>()
-                                    .encodedPinyin()
-                                    .size() == 2;
-                        if (!isSinglePinyinWord) {
-                            if (count >= limit) {
-                                return true;
-                            }
-                            count++;
+                auto findPinyinSlot =
+                    [&duplicateByPinyin, mask](std::string_view text,
+                                               std::string_view fullPinyin,
+                                               size_t h) -> FlatPinyinDedupSlot & {
+                    size_t pos = h & mask;
+                    while (true) {
+                        auto &slot = duplicateByPinyin[pos];
+                        if (!slot.occupied_ ||
+                            (slot.hash_ == h && slot.text_ == text &&
+                             slot.fullPinyin_ == fullPinyin)) {
+                            return slot;
                         }
+                        pos = (pos + 1) & mask;
                     }
+                };
+                auto findRangeSlot =
+                    [&duplicateByRange, mask](std::string_view text, size_t end,
+                                              size_t h) -> FlatRangeDedupSlot & {
+                    size_t pos = h & mask;
+                    while (true) {
+                        auto &slot = duplicateByRange[pos];
+                        if (!slot.occupied_ ||
+                            (slot.hash_ == h && slot.end_ == end &&
+                             slot.text_ == text)) {
+                            return slot;
+                        }
+                        pos = (pos + 1) & mask;
+                    }
+                };
 
-                    candidatesSet.insert(byPinyin.text_);
-                    duplicateByPinyin.insert(std::move(byPinyin));
-                    duplicateByRange.insert(std::move(byRange));
-                    return false;
-                });
+                std::erase_if(
+                    d->candidates_,
+                    [&findPinyinSlot, &findRangeSlot, &multiTextPool,
+                     &multiPinyinPool, &index, &count, beginSize,
+                     limit](const SentenceResult &candidate) {
+                        const bool beforeBeginSize = index++ < beginSize;
+                        const auto &sent = candidate.sentence();
+                        std::string_view textView;
+                        std::string_view fullPinyinView;
+                        if (sent.size() == 1) {
+                            textView = sent[0]->word();
+                            fullPinyinView =
+                                sent[0]->as<PinyinLatticeNode>().encodedPinyin();
+                        } else if (!sent.empty()) {
+                            textView =
+                                multiTextPool.emplace_back(candidate.toString());
+                            fullPinyinView = multiPinyinPool.emplace_back(
+                                sentenceEncodedFullPinyin(candidate));
+                        }
+
+                        const size_t pinyinHash =
+                            hashPinyinViewPair(textView, fullPinyinView);
+                        auto &pinyinSlot = findPinyinSlot(
+                            textView, fullPinyinView, pinyinHash);
+                        if (pinyinSlot.occupied_) {
+                            return true;
+                        }
+
+                        const size_t end = candidateSelectTo(candidate);
+                        const size_t rangeHash =
+                            hashSelectRangeView(textView, end);
+                        auto &rangeSlot =
+                            findRangeSlot(textView, end, rangeHash);
+                        if (rangeSlot.occupied_ && hasCorrection(candidate)) {
+                            return true;
+                        }
+
+                        if (!beforeBeginSize && limit) {
+                            const bool isSinglePinyinWord =
+                                sent.size() == 1 &&
+                                fullPinyinView.size() == 2;
+                            if (!isSinglePinyinWord) {
+                                if (count >= limit) {
+                                    return true;
+                                }
+                                count++;
+                            }
+                        }
+
+                        pinyinSlot.hash_ = pinyinHash;
+                        pinyinSlot.text_ = textView;
+                        pinyinSlot.fullPinyin_ = fullPinyinView;
+                        pinyinSlot.occupied_ = true;
+
+                        if (!rangeSlot.occupied_) {
+                            rangeSlot.hash_ = rangeHash;
+                            rangeSlot.text_ = textView;
+                            rangeSlot.end_ = end;
+                            rangeSlot.occupied_ = true;
+                        }
+                        return false;
+                    });
+            }
+            d->candidatesSetDirty_ = !d->candidates_.empty();
             // zc fork: for bare 2-letter digraph initials (sh/zh/ch), keep the top
             // single character at #1 and surface only the top 4 2-char s'h/z'h/c'h
             // abbreviations (#2..#5) so common single characters (说/时/上/事,

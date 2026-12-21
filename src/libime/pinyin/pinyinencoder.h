@@ -314,6 +314,7 @@ public:
 
     static const std::string &initialToString(PinyinInitial initial);
     static PinyinInitial stringToInitial(const std::string &str);
+    static PinyinInitial stringToInitialView(std::string_view str);
     static bool isValidInitial(char c) {
         return c >= firstInitial && c <= lastInitial;
     }
@@ -337,6 +338,8 @@ public:
     // This will use "ü" when possible.
     static std::string initialFinalToPinyinString(PinyinInitial initial,
                                                   PinyinFinal final);
+    static std::string_view
+    initialFinalToPinyinStringView(PinyinInitial initial, PinyinFinal final);
 
     static MatchedPinyinSyllables stringToSyllables(std::string_view pinyin,
                                                     PinyinFuzzyFlags flags);

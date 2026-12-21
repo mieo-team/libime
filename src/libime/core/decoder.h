@@ -11,6 +11,7 @@
 #include <memory>
 #include <string_view>
 #include <utility>
+#include <vector>
 #include <fcitx-utils/macros.h>
 #include <libime/core/dictionary.h>
 #include <libime/core/languagemodel.h>
@@ -43,6 +44,22 @@ public:
                 size_t beamSize = beamSizeDefault,
                 size_t frameSize = frameSizeDefault,
                 void *helper = nullptr) const;
+
+    std::vector<SentenceResult>
+    decodeExtraNBest(const SegmentGraph &graph, const Lattice &lattice,
+                     size_t nbest,
+                     float max = std::numeric_limits<float>::max(),
+                     float min = -std::numeric_limits<float>::max(),
+                     size_t beamSize = beamSizeDefault) const;
+
+    std::vector<SentenceResult>
+    decodeExtraNBest(const Lattice &lattice, const SegmentGraph &graph,
+                     size_t nbest,
+                     float max = std::numeric_limits<float>::max(),
+                     float min = -std::numeric_limits<float>::max(),
+                     size_t beamSize = beamSizeDefault) const {
+        return decodeExtraNBest(graph, lattice, nbest, max, min, beamSize);
+    }
 
 protected:
     LatticeNode *

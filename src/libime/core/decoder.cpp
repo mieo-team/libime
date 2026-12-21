@@ -70,11 +70,16 @@ public:
                   size_t beamSize) const;
     void backwardSearch(const SegmentGraph &graph, Lattice &l, size_t nbest,
                         float max, float min, size_t beamSize) const;
+    void collectBackwardNBest(const SegmentGraph &graph, const Lattice &l,
+                              size_t nbest, float max, float min,
+                              size_t beamSize,
+                              std::vector<SentenceResult> &out) const;
 
     // zc fork: unified edge score for forwardSearch & backwardSearch:
     // - Sink (to == nullptr): 0.0F for single-word paths; 0.30F * P(</s> | w) for multi-word paths.
     // - First word from <s> beginState: 0.45F * sBos + 0.55F * sNull (keeps sBos outState for 3-grams).
-    float transitionScore(const SegmentGraphNode *start, LatticeNode &parent,
+    float transitionScore(const SegmentGraphNode *start,
+                          const LatticeNode &parent,
                           const LatticeNode &node, State &outState) const {
         if (node.to() == nullptr) {
             outState = model_->nullState();
@@ -136,6 +141,33 @@ bool DecoderPrivate::buildLattice(
         auto &frame = frames[std::make_pair(path.front(), path.back())];
         const bool applyFrameSize =
             path.front() != &graph.start() && frameSize > 0;
+        // Make a maximum heap.
+        auto scoreGreaterThan = [](const auto &lhs, const auto &rhs) {
+            return lhs->score() > rhs->score();
+        };
+        // zc fork: once the frame heap is full, score using the already-resolved
+        // word.idx() before allocating a LatticeNode; strict '>' matches
+        // scoreGreaterThan so equal-score candidates are skipped identically.
+        if (applyFrameSize && frame.size() == frameSize) {
+            State dummy;
+            const float candScore =
+                model_->score(model_->nullState(), word, dummy) + adjust;
+            if (!(candScore > frame[0]->score())) {
+                return;
+            }
+            auto *node = q->createLatticeNode(
+                graph, model_, word.word(), word.idx(), path,
+                model_->nullState(), adjust, std::move(data), false);
+            if (!node) {
+                return;
+            }
+            node->setScore(candScore);
+            frame.emplace_back(node);
+            std::push_heap(frame.begin(), frame.end(), scoreGreaterThan);
+            std::pop_heap(frame.begin(), frame.end(), scoreGreaterThan);
+            frame.pop_back();
+            return;
+        }
         auto *node = q->createLatticeNode(
             graph, model_, word.word(), word.idx(), path, model_->nullState(),
             adjust, std::move(data), frame.empty());
@@ -147,27 +179,16 @@ bool DecoderPrivate::buildLattice(
         if (!applyFrameSize) {
             return;
         }
-        // Make a maximum heap.
-        auto scoreGreaterThan = [](const auto &lhs, const auto &rhs) {
-            return lhs->score() > rhs->score();
-        };
         // Just reach the limit, initialize the heap.
         if (frame.size() == frameSize) {
+            State dummy;
             for (auto &n : frame) {
-                // Cache the score here.
-                n->setScore(model_->singleWordScore(n->word()) + n->cost());
+                // Cache the score here using the already-resolved WordIndex.
+                WordNode tmp(n->word(), n->idx());
+                n->setScore(model_->score(model_->nullState(), tmp, dummy) +
+                            n->cost());
             }
             std::make_heap(frame.begin(), frame.end(), scoreGreaterThan);
-        } else if (frame.size() == frameSize + 1) {
-            // Cache the score here.
-            node->setScore(model_->singleWordScore(node->word()) +
-                           node->cost());
-            // Take a short cut, check if node score greater than minimum
-            if (scoreGreaterThan(node, frame[0])) {
-                std::push_heap(frame.begin(), frame.end(), scoreGreaterThan);
-                std::pop_heap(frame.begin(), frame.end(), scoreGreaterThan);
-            }
-            frame.pop_back();
         }
     };
 
@@ -282,19 +303,26 @@ std::string concatNBest(NBestNode *node, std::string_view sep = "") {
     return result;
 }
 
-void DecoderPrivate::backwardSearch(const SegmentGraph &graph, Lattice &l,
-                                    size_t nbest, float max, float min,
-                                    size_t beamSize) const {
-    auto &lattice = l.d_ptr->lattice_;
+void DecoderPrivate::collectBackwardNBest(
+    const SegmentGraph &graph, const Lattice &l, size_t nbest, float max,
+    float min, size_t beamSize, std::vector<SentenceResult> &out) const {
+    if (nbest == 0) {
+        return;
+    }
+    const auto &lattice = l.d_ptr->lattice_;
+    auto startIter = lattice.find(&graph.start());
+    auto endIter = lattice.find(nullptr);
+    if (startIter == lattice.end() || startIter->second.empty() ||
+        endIter == lattice.end() || endIter->second.empty()) {
+        return;
+    }
     State state;
-    // backward search
-    assert(lattice[&graph.start()].size() == 1);
-    assert(lattice[nullptr].size() == 1);
-    auto *pos = &lattice[nullptr][0];
-    l.d_ptr->nbests_.push_back(pos->toSentenceResult());
+    const auto *bos = &startIter->second[0];
+    const auto *eos = &endIter->second[0];
+    out.push_back(eos->toSentenceResult());
     if (nbest > 1) {
         std::unordered_set<std::string> dup;
-        dup.insert(l.d_ptr->nbests_[0].toString());
+        dup.insert(out.back().toString());
         using PriorityQueueType =
             std::priority_queue<std::shared_ptr<NBestNode>,
                                 std::vector<std::shared_ptr<NBestNode>>,
@@ -302,13 +330,11 @@ void DecoderPrivate::backwardSearch(const SegmentGraph &graph, Lattice &l,
         PriorityQueueType q;
         PriorityQueueType result;
 
-        auto *eos = &lattice[nullptr][0];
         auto newNBestNode = [](const LatticeNode *node) {
             return std::make_shared<NBestNode>(node);
         };
         q.push(newNBestNode(eos));
         int acc = 0;
-        auto *bos = &lattice[&graph.start()][0];
         while (!q.empty()) {
             std::shared_ptr<NBestNode> node = q.top();
             q.pop();
@@ -330,16 +356,20 @@ void DecoderPrivate::backwardSearch(const SegmentGraph &graph, Lattice &l,
                 if (acc >= MAX_BACKWARD_SEARCH_SIZE) {
                     continue;
                 }
+                auto fromIter = lattice.find(node->node_->from());
+                if (fromIter == lattice.end()) {
+                    continue;
+                }
+                const auto &fromNodes = fromIter->second;
                 auto searchSize = beamSize;
                 if (searchSize) {
-                    searchSize = std::min(searchSize,
-                                          lattice[node->node_->from()].size());
+                    searchSize = std::min(searchSize, fromNodes.size());
                 } else {
-                    searchSize = lattice[node->node_->from()].size();
+                    searchSize = fromNodes.size();
                 }
                 const bool isSink = (node->node_->to() == nullptr);
-                for (auto &from : lattice[node->node_->from()] |
-                                      std::views::take(searchSize)) {
+                for (const auto &from :
+                     fromNodes | std::views::take(searchSize)) {
                     const float score =
                         transitionScore(&graph.start(), from, *node->node_,
                                         state) +
@@ -374,18 +404,27 @@ void DecoderPrivate::backwardSearch(const SegmentGraph &graph, Lattice &l,
                 pivot = pivot->next_;
                 count++;
             }
-            SentenceResult::Sentence result;
-            result.reserve(count);
+            SentenceResult::Sentence sentence;
+            sentence.reserve(count);
             pivot = node->next_;
             while (pivot) {
                 if (pivot->node_->to()) {
-                    result.emplace_back(pivot->node_);
+                    sentence.emplace_back(pivot->node_);
                 }
                 pivot = pivot->next_;
             }
-            l.d_ptr->nbests_.emplace_back(std::move(result), node->fn_);
+            out.emplace_back(std::move(sentence), node->fn_);
         }
     }
+}
+
+void DecoderPrivate::backwardSearch(const SegmentGraph &graph, Lattice &l,
+                                    size_t nbest, float max, float min,
+                                    size_t beamSize) const {
+    assert(l.d_ptr->lattice_[&graph.start()].size() == 1);
+    assert(l.d_ptr->lattice_[nullptr].size() == 1);
+    collectBackwardNBest(graph, l, std::max<size_t>(1, nbest), max, min,
+                         beamSize, l.d_ptr->nbests_);
 }
 
 Decoder::Decoder(const Dictionary *dict, const LanguageModelBase *model)
@@ -430,6 +469,19 @@ bool Decoder::decode(Lattice &l, const SegmentGraph &graph, size_t nbest,
     d->backwardSearch(graph, l, nbest, max, min, beamSize);
     LIBIME_DEBUG() << "Backward Search: " << millisecondsTill(t0);
     return true;
+}
+
+std::vector<SentenceResult>
+Decoder::decodeExtraNBest(const SegmentGraph &graph, const Lattice &l,
+                          size_t nbest, float max, float min,
+                          size_t beamSize) const {
+    FCITX_D();
+    std::vector<SentenceResult> out;
+    if (nbest == 0) {
+        return out;
+    }
+    d->collectBackwardNBest(graph, l, nbest, max, min, beamSize, out);
+    return out;
 }
 
 LatticeNode *Decoder::createLatticeNodeImpl(
